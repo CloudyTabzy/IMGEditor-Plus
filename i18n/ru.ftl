@@ -252,6 +252,18 @@ import-check-note = Импорт в любом случае выполняетс
 import-check-import-anyway = Всё равно импортировать
 import-check-cancel = Отменить импорт
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Заменить или пропустить файлы
+import-duplicates-one = Запись с именем «{ $name }» уже есть в этом архиве.
+import-duplicates-many = Файлов с теми же именами, что и у записей в этом архиве: { $count }
+import-duplicates-more = …и ещё { $count }.
+import-duplicates-note = Игры находят записи по имени, поэтому из записей с одним именем может использоваться только одна. При замене запись сохраняет своё место в списке.
+import-duplicates-replace = Заменить
+import-duplicates-skip = Пропустить
+import-duplicates-replace-all = Заменить все
+import-duplicates-skip-all = Пропустить все
+
 ## Import folder dialog
 
 dialog-folder-import-title = Импорт папки
@@ -448,6 +460,7 @@ toast-read-failed = Не удалось прочитать { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Импорт отменён.
+toast-import-replaced = Заменено существующих записей: { $count }.
 toast-imported = Импортировано файлов: { $count }.
 toast-imported-unchecked = Импортировано файлов: { $count }. Целевая игра не выбрана, поэтому форматы не проверялись.
 toast-imported-with-skipped = Импортировано файлов: { $count } (пропущено: { $skipped } — см. журнал архива).
@@ -766,7 +779,9 @@ entry-name-not-ascii = в имени есть символы, которые и�
 entry-name-too-long = имя слишком длинное (максимум байт: { $limit })
 import-skip-no-extension = у файла нет расширения
 import-skip-not-file = это не обычный файл
+import-skip-duplicate = запись с таким именем уже существует
 log-import-skipped = Пропущен { $name }: { $reason }
+log-replaced-entries = Заменено существующих записей: { $count }
 toast-rename-rejected = Не удалось переименовать: { $reason }
 
 ## Entry details: source and format summary

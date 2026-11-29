@@ -1,5 +1,6 @@
 use quick_cache::sync::GuardResult;
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -27,10 +28,12 @@ use crate::i18n::{Language, LanguageSetting, t};
 use crate::inspector::animation::transport::PlaybackState;
 use crate::inspector::scene3d::mesh::SceneTexture;
 use crate::inspector::viewer3d::{self, ViewerEvent};
-use crate::parser::{DecodedTexture, EntryInspection, ImgVersion, inspect_entry_cached};
+use crate::parser::{
+    DecodedTexture, DuplicatePolicy, EntryInspection, ImgVersion, inspect_entry_cached,
+};
 use crate::tasks::{
-    ExportMode, ExportTask, FolderDuplicatePolicy, FolderImportOutcome, FolderImportPlan,
-    FolderImportSummary, FolderImportTask, PackOutcome, PackTask, SaveTask, scan_import_folder,
+    ExportMode, ExportTask, FolderImportOutcome, FolderImportPlan, FolderImportSummary,
+    FolderImportTask, PackOutcome, PackTask, SaveTask, scan_import_folder,
 };
 use crate::ui::animator::Animator;
 use crate::ui::design::Design;
@@ -471,12 +474,8 @@ pub enum Message {
     ImportPreflightCompleted {
         target: ImportTarget,
         paths: Vec<PathBuf>,
-        folder: Option<
-            Box<(
-                crate::tasks::FolderImportPlan,
-                crate::tasks::FolderDuplicatePolicy,
-            )>,
-        >,
+        folder: Option<Box<(FolderImportPlan, DuplicatePolicy)>>,
+        on_duplicate: Option<DuplicatePolicy>,
         checks: Vec<crate::compat::scan::ImportFileCheck>,
     },
     /// User chose to import despite flagged formats.
@@ -487,8 +486,15 @@ pub enum Message {
         target: ImportTarget,
         /// Whether the pre-flight format check ran (a target was set).
         checked: bool,
+        /// `None` asks the user when a file is named like an existing entry.
+        on_duplicate: Option<DuplicatePolicy>,
         result: Result<crate::parser::PreparedImportBatch, String>,
     },
+    /// The user chose what to do with the files in the front
+    /// duplicate-names dialog.
+    ResolveImportDuplicates(DuplicatePolicy),
+    /// The user cancelled the import at the duplicate-names dialog.
+    CancelImportDuplicates,
     ImportFolder,
     ImportFolderResult(Option<PathBuf>),
     /// File ▸ Set game folder…: pick the folder used to resolve the
@@ -501,7 +507,7 @@ pub enum Message {
         index: usize,
         result: Result<FolderImportPlan, String>,
     },
-    ConfirmFolderImport(FolderDuplicatePolicy),
+    ConfirmFolderImport(DuplicatePolicy),
     CancelFolderImport,
     FolderImportCompleted {
         index: usize,
@@ -1091,8 +1097,21 @@ pub struct PendingImport {
     pub target: ImportTarget,
     pub paths: Vec<PathBuf>,
     /// Folder imports resume through their plan + chosen duplicate policy.
-    pub folder: Option<(FolderImportPlan, FolderDuplicatePolicy)>,
+    pub folder: Option<(FolderImportPlan, DuplicatePolicy)>,
+    /// Duplicate handling for file imports; `None` asks.
+    pub on_duplicate: Option<DuplicatePolicy>,
     pub checks: Vec<crate::compat::scan::ImportFileCheck>,
+}
+
+/// A prepared import paused because some files are named like entries
+/// already in the archive, or like each other.
+#[derive(Debug, Clone)]
+pub struct PendingDuplicates {
+    pub target: ImportTarget,
+    pub checked: bool,
+    pub batch: crate::parser::PreparedImportBatch,
+    /// The colliding names, once each, in batch order.
+    pub names: Vec<String>,
 }
 
 impl PendingImport {
@@ -1396,6 +1415,9 @@ pub struct App {
     pub pending_folder_import: Option<(usize, FolderImportPlan)>,
     /// Import waiting on the pre-flight format check dialog.
     pub pending_import: Option<PendingImport>,
+    /// Imports waiting on the duplicate-names dialog, which shows the
+    /// front one. Batches for the same archive merge into one entry.
+    pub pending_duplicates: VecDeque<PendingDuplicates>,
     /// Paths accumulated from one OS drag-and-drop burst before flushing
     /// them as a single batch.
     pending_drop_paths: Vec<PathBuf>,
@@ -1760,6 +1782,7 @@ impl App {
             toast: None,
             pending_folder_import: None,
             pending_import: None,
+            pending_duplicates: VecDeque::new(),
             pending_drop_paths: Vec::new(),
             drop_flush_scheduled: false,
             pending_save: None,
@@ -2003,7 +2026,8 @@ impl App {
         &mut self,
         index: usize,
         paths: Vec<PathBuf>,
-        folder: Option<(FolderImportPlan, FolderDuplicatePolicy)>,
+        folder: Option<(FolderImportPlan, DuplicatePolicy)>,
+        on_duplicate: Option<DuplicatePolicy>,
     ) -> Task<Message> {
         let Some(archive) = self.editor.archives().get(index) else {
             return Task::none();
@@ -2019,7 +2043,7 @@ impl App {
                     let archive = archive.clone();
                     self.run_folder_import(index, archive, plan, policy)
                 }
-                None => Self::import_archive_task(target_info, version, paths, false),
+                None => Self::import_archive_task(target_info, version, paths, false, on_duplicate),
             };
         };
         let check_paths = paths.clone();
@@ -2035,6 +2059,7 @@ impl App {
                 target: target_info,
                 paths,
                 folder: folder.map(Box::new),
+                on_duplicate,
                 checks: result.unwrap_or_default(),
             },
         )
@@ -2045,6 +2070,7 @@ impl App {
         version: ImgVersion,
         paths: Vec<PathBuf>,
         checked: bool,
+        on_duplicate: Option<DuplicatePolicy>,
     ) -> Task<Message> {
         Task::perform(
             async move {
@@ -2057,9 +2083,90 @@ impl App {
             move |result| Message::ImportCompleted {
                 target,
                 checked,
+                on_duplicate,
                 result,
             },
         )
+    }
+
+    /// Apply a batch unless some files are named like entries already in
+    /// the archive; then park it for the duplicate-names dialog. A batch
+    /// for an archive that already has one waiting joins it, so the user
+    /// decides once and sees every clash.
+    fn apply_import_or_ask(
+        &mut self,
+        index: usize,
+        target: ImportTarget,
+        checked: bool,
+        batch: crate::parser::PreparedImportBatch,
+    ) -> Task<Message> {
+        let archive = &self.editor.archives()[index];
+        if let Some(pending) = self
+            .pending_duplicates
+            .iter_mut()
+            .find(|pending| pending.target == target)
+        {
+            pending.checked &= checked;
+            pending.batch.entries.extend(batch.entries);
+            pending.batch.logs.extend(batch.logs);
+            pending.batch.skipped += batch.skipped;
+            pending.names = Editor::duplicate_import_names(archive, &pending.batch.entries);
+            return Task::none();
+        }
+        let names = Editor::duplicate_import_names(archive, &batch.entries);
+        if names.is_empty() {
+            return self.apply_import(index, batch, checked, DuplicatePolicy::Skip);
+        }
+        self.pending_duplicates.push_back(PendingDuplicates {
+            target,
+            checked,
+            batch,
+            names,
+        });
+        Task::none()
+    }
+
+    fn apply_import(
+        &mut self,
+        index: usize,
+        batch: crate::parser::PreparedImportBatch,
+        checked: bool,
+        policy: DuplicatePolicy,
+    ) -> Task<Message> {
+        let prepared_skips = batch.skipped;
+        let applied = {
+            let archive = &mut self.editor.archives_mut()[index];
+            let applied = Editor::apply_prepared_import(archive, batch, policy);
+            if applied.imported() > 0 {
+                archive.update_selected_list(&self.search, self.config.literal_file_types);
+                Self::adopt_target(&self.config, archive);
+            }
+            applied
+        };
+        let count = applied.imported();
+        let skipped = prepared_skips + applied.skipped;
+        if count > 0 {
+            self.refresh_imported_verdicts(index);
+        }
+        if skipped > 0 {
+            self.toast_extended_duration = true;
+        }
+        let mut toast = match (count, skipped, checked) {
+            (0, s, _) if s > 0 => t::toast_import_none_skipped(s),
+            (c, s, true) if s > 0 => t::toast_imported_with_skipped(c, s),
+            (c, s, false) if s > 0 => t::toast_imported_unchecked_with_skipped(c, s),
+            (c, _, true) => t::toast_imported(c),
+            (c, _, false) => t::toast_imported_unchecked(c),
+        };
+        if applied.replaced > 0 {
+            toast = format!("{toast} {}", t::toast_import_replaced(applied.replaced));
+        }
+        self.toast = Some(toast);
+        if applied.replaced > 0 {
+            self.after_entries_replaced(index, applied.shifted)
+        } else {
+            Task::none()
+        }
     }
 
     fn flush_dropped_files(&mut self) -> Task<Message> {
@@ -2099,7 +2206,7 @@ impl App {
 
         if !import_paths.is_empty() {
             if let Some(index) = self.editor.selected_archive() {
-                tasks.push(self.begin_import(index, import_paths, None));
+                tasks.push(self.begin_import(index, import_paths, None, None));
             } else if archive_count > 0 {
                 self.toast_extended_duration = true;
                 self.toast = Some(t::toast_drop_mixed_no_archive(
@@ -2391,6 +2498,7 @@ impl App {
             || self.show_unsupported.is_some()
             || self.pending_folder_import.is_some()
             || self.pending_import.is_some()
+            || !self.pending_duplicates.is_empty()
             || self.pending_save.is_some()
             || self.pending_replace.is_some()
             || self.pending_new_txd.is_some()
@@ -3542,6 +3650,13 @@ impl App {
         {
             self.pending_import = None;
         }
+        let editor = &self.editor;
+        self.pending_duplicates.retain(|pending| {
+            editor
+                .archives()
+                .iter()
+                .any(|archive| pending.target.matches(archive))
+        });
         self.active_viewer_entry = None;
         self.clear_viewer_load();
         self.viewer3d_handle.clear();
@@ -3739,7 +3854,7 @@ impl App {
         index: usize,
         archive: ArchiveInfo,
         plan: FolderImportPlan,
-        duplicate_policy: FolderDuplicatePolicy,
+        duplicate_policy: DuplicatePolicy,
     ) -> Task<Message> {
         if !archive.progress.try_start() {
             self.toast = Some(t::toast_operation_running());
@@ -5049,12 +5164,13 @@ impl App {
                     self.toast = Some(t::toast_open_archive_to_import());
                     return Task::none();
                 };
-                self.begin_import(index, paths, None)
+                self.begin_import(index, paths, None, None)
             }
             Message::ImportPreflightCompleted {
                 target,
                 paths,
                 folder,
+                on_duplicate,
                 checks,
             } => {
                 let folder = folder.map(|boxed| *boxed);
@@ -5063,6 +5179,7 @@ impl App {
                         && existing.target == target
                         && existing.folder.is_none()
                         && folder.is_none()
+                        && existing.on_duplicate == on_duplicate
                     {
                         existing.paths.extend(paths);
                         existing.checks.extend(checks);
@@ -5071,6 +5188,7 @@ impl App {
                             target,
                             paths,
                             folder,
+                            on_duplicate,
                             checks,
                         });
                     }
@@ -5087,7 +5205,7 @@ impl App {
                     }
                     None => {
                         let version = self.editor.archives()[index].version;
-                        Self::import_archive_task(target, version, paths, true)
+                        Self::import_archive_task(target, version, paths, true, on_duplicate)
                     }
                 }
             }
@@ -5106,7 +5224,13 @@ impl App {
                     }
                     None => {
                         let version = self.editor.archives()[index].version;
-                        Self::import_archive_task(pending.target, version, pending.paths, true)
+                        Self::import_archive_task(
+                            pending.target,
+                            version,
+                            pending.paths,
+                            true,
+                            pending.on_duplicate,
+                        )
                     }
                 }
             }
@@ -5118,46 +5242,38 @@ impl App {
             Message::ImportCompleted {
                 target,
                 checked,
+                on_duplicate,
                 result,
             } => {
-                match result {
-                    Ok(batch) => {
-                        let Some(index) = self.resolve_import_target(&target) else {
-                            self.toast = Some(t::toast_target_archive_closed());
-                            return Task::none();
-                        };
-                        let skipped = batch.skipped;
-                        let count = {
-                            let archive = &mut self.editor.archives_mut()[index];
-                            let count = Editor::apply_prepared_import(archive, batch, false);
-                            if count > 0 {
-                                archive.update_selected_list(
-                                    &self.search,
-                                    self.config.literal_file_types,
-                                );
-                                Self::adopt_target(&self.config, archive);
-                            }
-                            count
-                        };
-                        if count > 0 {
-                            self.refresh_imported_verdicts(index);
-                        }
-                        if skipped > 0 {
-                            self.toast_extended_duration = true;
-                        }
-                        self.toast = Some(match (count, skipped, checked) {
-                            (0, s, _) if s > 0 => t::toast_import_none_skipped(s),
-                            (c, s, true) if s > 0 => t::toast_imported_with_skipped(c, s),
-                            (c, s, false) if s > 0 => {
-                                t::toast_imported_unchecked_with_skipped(c, s)
-                            }
-                            (c, _, true) => t::toast_imported(c),
-                            (c, _, false) => t::toast_imported_unchecked(c),
-                        });
-                    }
+                let batch = match result {
+                    Ok(batch) => batch,
                     Err(error) => {
-                        self.toast = Some(t::toast_import_failed(error.to_string()));
+                        self.toast = Some(t::toast_import_failed(error));
+                        return Task::none();
                     }
+                };
+                let Some(index) = self.resolve_import_target(&target) else {
+                    self.toast = Some(t::toast_target_archive_closed());
+                    return Task::none();
+                };
+                match on_duplicate {
+                    Some(policy) => self.apply_import(index, batch, checked, policy),
+                    None => self.apply_import_or_ask(index, target, checked, batch),
+                }
+            }
+            Message::ResolveImportDuplicates(policy) => {
+                let Some(pending) = self.pending_duplicates.pop_front() else {
+                    return Task::none();
+                };
+                let Some(index) = self.resolve_import_target(&pending.target) else {
+                    self.toast = Some(t::toast_target_archive_closed());
+                    return Task::none();
+                };
+                self.apply_import(index, pending.batch, pending.checked, policy)
+            }
+            Message::CancelImportDuplicates => {
+                if self.pending_duplicates.pop_front().is_some() {
+                    self.toast = Some(t::toast_import_cancelled());
                 }
                 Task::none()
             }
@@ -5237,7 +5353,12 @@ impl App {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
-                self.begin_import(index, plan.files.clone(), Some((plan, duplicate_policy)))
+                self.begin_import(
+                    index,
+                    plan.files.clone(),
+                    Some((plan, duplicate_policy)),
+                    None,
+                )
             }
             Message::CancelFolderImport => {
                 self.pending_folder_import = None;
@@ -5634,6 +5755,10 @@ impl App {
                     return Task::none();
                 }
                 if self.pending_folder_import.take().is_some() {
+                    return Task::none();
+                }
+                if self.pending_duplicates.pop_front().is_some() {
+                    self.toast = Some(t::toast_import_cancelled());
                     return Task::none();
                 }
                 if self.pending_save.is_some() {
@@ -11956,7 +12081,7 @@ mod tests {
         app.editor.archives_mut()[0].target_game = Some("gta3");
 
         // Not blocked while the check runs.
-        let task = app.begin_import(0, vec![nft.clone()], None);
+        let task = app.begin_import(0, vec![nft.clone()], None, None);
         let messages = drain_task(task);
         assert!(matches!(
             messages.as_slice(),
@@ -11983,7 +12108,7 @@ mod tests {
 
         let mut app = test_app_with_entries();
         assert!(app.editor.archives()[0].target_game.is_none());
-        let task = app.begin_import(0, vec![nft], None);
+        let task = app.begin_import(0, vec![nft], None, None);
         // No pre-flight task is scheduled: the import goes straight in.
         let messages = drain_task(task);
         assert!(
@@ -13494,6 +13619,193 @@ mod tests {
             .expect("preflight dialog should stay open");
         assert_eq!(pending.paths.len(), 2);
         assert_eq!(pending.flagged().len(), 2);
+    }
+
+    fn write_import_files(dir: &std::path::Path, names: &[&str]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, name.as_bytes()).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn entry_names(app: &App) -> Vec<String> {
+        app.editor.archives()[0]
+            .entries
+            .iter()
+            .map(|entry| entry.file_name.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn dropping_a_file_named_like_an_entry_asks_then_replaces_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "new.txd"]);
+        let mut app = test_app_with_entries();
+        app.editor.select_entry(0, false, false);
+
+        run_message_waves(
+            &mut app,
+            paths.into_iter().map(Message::FilesDropped).collect(),
+        );
+
+        assert_eq!(
+            entry_names(&app),
+            ["first.dff", "second.txd"],
+            "nothing is imported before the user decides"
+        );
+        let pending = app
+            .pending_duplicates
+            .front()
+            .expect("a name clash must open the dialog");
+        assert_eq!(pending.names, ["first.dff"]);
+        assert!(app.modal_open());
+
+        run_message_waves(
+            &mut app,
+            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
+        );
+
+        assert!(app.pending_duplicates.is_empty());
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd", "new.txd"]);
+        let replaced = &app.editor.archives()[0].entries[0];
+        assert!(replaced.imported && replaced.selected);
+        assert_eq!(
+            replaced.source_path.as_deref(),
+            Some(dir.path().join("first.dff").as_path())
+        );
+        assert_eq!(app.editor.selected_entry(), Some(0));
+        let toast = app.toast.as_deref().unwrap_or_default();
+        assert!(
+            toast.contains("Imported 2 files") && toast.contains("1 existing entry was replaced."),
+            "unexpected toast: {toast}"
+        );
+    }
+
+    #[test]
+    fn skipping_duplicates_keeps_the_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "new.txd"]);
+        let mut app = test_app_with_entries();
+
+        run_message_waves(
+            &mut app,
+            paths.into_iter().map(Message::FilesDropped).collect(),
+        );
+        run_message_waves(
+            &mut app,
+            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Skip)],
+        );
+
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd", "new.txd"]);
+        assert!(!app.editor.archives()[0].entries[0].imported);
+        let toast = app.toast.as_deref().unwrap_or_default();
+        assert!(
+            toast.contains("Imported 1 file") && toast.contains("1 skipped"),
+            "unexpected toast: {toast}"
+        );
+    }
+
+    #[test]
+    fn cancelling_or_escaping_the_duplicate_dialog_imports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "new.txd"]);
+        let mut app = test_app_with_entries();
+
+        for dismiss in [Message::CancelImportDuplicates, Message::ClearSelection] {
+            run_message_waves(
+                &mut app,
+                paths.iter().cloned().map(Message::FilesDropped).collect(),
+            );
+            assert_eq!(app.pending_duplicates.len(), 1);
+            run_message_waves(&mut app, vec![dismiss]);
+            assert!(app.pending_duplicates.is_empty());
+            assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
+            assert!(!app.editor.archives()[0].dirty);
+            assert_eq!(app.toast.as_deref(), Some("Import cancelled."));
+        }
+    }
+
+    #[test]
+    fn concurrent_menu_imports_with_clashes_share_one_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "second.txd"]);
+        let mut app = test_app_with_entries();
+
+        let task_one = app.update(Message::ImportFilesResult(vec![paths[0].clone()]));
+        let task_two = app.update(Message::ImportFilesResult(vec![paths[1].clone()]));
+        for message in drain_task(task_one).into_iter().chain(drain_task(task_two)) {
+            let _ = app.update(message);
+        }
+
+        assert_eq!(app.pending_duplicates.len(), 1);
+        assert_eq!(app.pending_duplicates[0].names, ["first.dff", "second.txd"]);
+        run_message_waves(
+            &mut app,
+            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
+        );
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
+        assert!(
+            app.editor.archives()[0]
+                .entries
+                .iter()
+                .all(|entry| entry.imported)
+        );
+        assert!(
+            app.toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("2 existing entries were replaced.")),
+            "unexpected toast: {:?}",
+            app.toast
+        );
+    }
+
+    #[test]
+    fn files_sharing_a_name_in_one_drop_never_leave_two_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older");
+        let newer = dir.path().join("newer");
+        std::fs::create_dir(&older).unwrap();
+        std::fs::create_dir(&newer).unwrap();
+        let mut paths = write_import_files(&older, &["skin.dff"]);
+        paths.extend(write_import_files(&newer, &["SKIN.dff"]));
+        let mut app = test_app_with_entries();
+
+        run_message_waves(
+            &mut app,
+            paths.into_iter().map(Message::FilesDropped).collect(),
+        );
+        assert_eq!(app.pending_duplicates[0].names, ["SKIN.dff"]);
+        run_message_waves(
+            &mut app,
+            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
+        );
+
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd", "SKIN.dff"]);
+        assert_eq!(
+            app.editor.archives()[0].entries[2].source_path.as_deref(),
+            Some(newer.join("SKIN.dff").as_path()),
+            "the later file wins"
+        );
+    }
+
+    #[test]
+    fn closing_the_target_archive_drops_its_duplicate_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff"]);
+        let mut app = test_app_with_entries();
+
+        run_message_waves(
+            &mut app,
+            paths.into_iter().map(Message::FilesDropped).collect(),
+        );
+        assert_eq!(app.pending_duplicates.len(), 1);
+        let _ = app.close_archive_at(0);
+        assert!(app.pending_duplicates.is_empty());
+        assert!(!app.modal_open());
     }
 
     #[test]

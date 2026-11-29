@@ -334,6 +334,23 @@ import-check-note = As importações são gravadas como estão de qualquer forma
 import-check-import-anyway = Importar mesmo assim
 import-check-cancel = Cancelar importação
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Substituir ou ignorar arquivos
+import-duplicates-one = Já existe uma entrada chamada “{ $name }” neste arquivo.
+import-duplicates-many =
+    { $count ->
+        [0] { $count } arquivos têm o mesmo nome de entradas que já estão neste arquivo:
+        [one] { $count } arquivo tem o mesmo nome de uma entrada que já está neste arquivo:
+       *[other] { $count } arquivos têm o mesmo nome de entradas que já estão neste arquivo:
+    }
+import-duplicates-more = …e mais { $count }.
+import-duplicates-note = Os jogos encontram as entradas pelo nome, então só uma entrada por nome pode ser usada. Ao substituir, a entrada mantém sua posição na lista.
+import-duplicates-replace = Substituir
+import-duplicates-skip = Ignorar
+import-duplicates-replace-all = Substituir todos
+import-duplicates-skip-all = Ignorar todos
+
 ## Import folder dialog
 
 dialog-folder-import-title = Importar pasta
@@ -575,6 +592,12 @@ toast-read-failed = Falha ao ler { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Importação cancelada.
+toast-import-replaced =
+    { $count ->
+        [0] { $count } entradas existentes foram substituídas.
+        [one] { $count } entrada existente foi substituída.
+       *[other] { $count } entradas existentes foram substituídas.
+    }
 toast-imported =
     { $count ->
         [0] { $count } arquivos importados.
@@ -1018,7 +1041,14 @@ entry-name-not-ascii = o nome tem caracteres que os jogos não conseguem ler (us
 entry-name-too-long = o nome passa de { $limit } bytes
 import-skip-no-extension = o arquivo não tem extensão
 import-skip-not-file = não é um arquivo comum
+import-skip-duplicate = já existe uma entrada com este nome
 log-import-skipped = { $name } ignorado: { $reason }
+log-replaced-entries =
+    { $count ->
+        [0] { $count } entradas existentes substituídas
+        [one] { $count } entrada existente substituída
+       *[other] { $count } entradas existentes substituídas
+    }
 toast-rename-rejected = Não foi possível renomear: { $reason }
 
 ## Entry details: source and format summary

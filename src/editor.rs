@@ -1,12 +1,31 @@
 use std::path::{Path, PathBuf};
 
+use compact_str::CompactString;
+
 use crate::archive::{ArchiveInfo, EntryInfo};
+use crate::collections::{HashMap, HashSet};
 use crate::i18n::t;
 use crate::parser::{
-    ImgVersion, ImportEntryResult, PreparedImportBatch, import_entry_with_result,
-    place_imported_entry,
+    DuplicatePolicy, ImgVersion, ImportEntryResult, PreparedImportBatch, import_entry_with_result,
 };
 use crate::sort::SortChain;
+
+/// What [`Editor::apply_prepared_import`] did with a batch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportApplied {
+    pub added: usize,
+    pub replaced: usize,
+    /// Duplicates left out under [`DuplicatePolicy::Skip`].
+    pub skipped: usize,
+    /// Duplicate rows were removed, so entry indices moved.
+    pub shifted: bool,
+}
+
+impl ImportApplied {
+    pub fn imported(&self) -> usize {
+        self.added + self.replaced
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Editor {
@@ -356,21 +375,109 @@ impl Editor {
         Self::finish_import(archive, count, shifted);
     }
 
+    /// Names of the batch files that would land on an existing row: named
+    /// like an entry already in `archive` or like an earlier file in the
+    /// batch. Each name is listed once, in batch order.
+    pub fn duplicate_import_names(archive: &ArchiveInfo, entries: &[EntryInfo]) -> Vec<String> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut taken: HashSet<&str> = archive
+            .entries
+            .iter()
+            .map(|entry| entry.file_name_lower.as_str())
+            .collect();
+        let mut listed: HashSet<&str> = HashSet::new();
+        let mut names = Vec::new();
+        for entry in entries {
+            let key = entry.file_name_lower.as_str();
+            if !taken.insert(key) && listed.insert(key) {
+                names.push(entry.file_name.to_string());
+            }
+        }
+        names
+    }
+
+    /// Merge a prepared batch into `archive`. A file named like an entry
+    /// already there, or like an earlier file in the batch, is a duplicate:
+    /// `policy` either skips it or puts it in that entry's row, as
+    /// [`crate::parser::place_imported_entry`] does, so a batch never
+    /// leaves two rows with one name.
     pub fn apply_prepared_import(
         archive: &mut ArchiveInfo,
         batch: PreparedImportBatch,
-        replace: bool,
-    ) -> usize {
+        policy: DuplicatePolicy,
+    ) -> ImportApplied {
         for line in batch.logs {
             archive.add_log(line);
         }
-        let count = batch.entries.len();
-        let mut shifted = false;
-        for entry in batch.entries {
-            shifted |= place_imported_entry(archive, entry, replace).shifts_indices();
+        let mut applied = ImportApplied::default();
+        let mut rows: HashMap<CompactString, usize> = HashMap::new();
+        let mut extra_rows: HashMap<CompactString, Vec<usize>> = HashMap::new();
+        if !batch.entries.is_empty() {
+            rows.reserve(archive.entries.len() + batch.entries.len());
+            for (row, entry) in archive.entries.iter().enumerate() {
+                if rows.contains_key(entry.file_name_lower.as_str()) {
+                    extra_rows
+                        .entry(entry.file_name_lower.clone())
+                        .or_default()
+                        .push(row);
+                } else {
+                    rows.insert(entry.file_name_lower.clone(), row);
+                }
+            }
         }
-        Self::finish_import(archive, count, shifted);
-        count
+
+        let mut replaced_rows: HashSet<usize> = HashSet::new();
+        let mut removed_rows: Vec<usize> = Vec::new();
+        for mut entry in batch.entries {
+            match rows.get(entry.file_name_lower.as_str()).copied() {
+                None => {
+                    rows.insert(entry.file_name_lower.clone(), archive.entries.len());
+                    archive.entries.push(entry);
+                    applied.added += 1;
+                }
+                Some(_) if policy == DuplicatePolicy::Skip => {
+                    archive.add_log(t::log_import_skipped(
+                        entry.file_name.as_str(),
+                        t::import_skip_duplicate().as_str(),
+                    ));
+                    applied.skipped += 1;
+                }
+                Some(row) => {
+                    if let Some(extra) = extra_rows.remove(entry.file_name_lower.as_str()) {
+                        removed_rows.extend(extra);
+                    }
+                    entry.selected = archive.entries[row].selected;
+                    archive.entries[row] = entry;
+                    replaced_rows.insert(row);
+                    applied.replaced += 1;
+                }
+            }
+        }
+
+        if !removed_rows.is_empty() {
+            removed_rows.sort_unstable();
+            let mut position = 0;
+            archive.entries.retain(|_| {
+                let keep = removed_rows.binary_search(&position).is_err();
+                position += 1;
+                keep
+            });
+            applied.shifted = true;
+        } else if !replaced_rows.is_empty()
+            && let Some(report) = archive.compat_report.as_mut()
+        {
+            report
+                .entry_verdicts
+                .retain(|verdict| !replaced_rows.contains(&verdict.entry_index));
+        }
+
+        Self::finish_import(archive, applied.imported(), applied.shifted);
+        if applied.replaced > 0 {
+            archive.add_log(t::log_replaced_entries(applied.replaced));
+        }
+        applied
     }
 
     /// Removing a duplicate row moves later rows, so the index-keyed
@@ -440,6 +547,164 @@ fn unique_archive_name(archives: &[ArchiveInfo], base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepared(names: &[&str]) -> PreparedImportBatch {
+        PreparedImportBatch {
+            entries: names
+                .iter()
+                .map(|name| {
+                    let mut entry = EntryInfo::new(*name);
+                    entry.imported = true;
+                    entry
+                })
+                .collect(),
+            ..PreparedImportBatch::default()
+        }
+    }
+
+    fn archive_with(names: &[&str]) -> ArchiveInfo {
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::Two);
+        archive
+            .entries
+            .extend(names.iter().map(|name| EntryInfo::new(*name)));
+        archive
+    }
+
+    fn verdict(entry_index: usize) -> crate::compat::scan::EntryVerdict {
+        crate::compat::scan::EntryVerdict {
+            entry_index,
+            file_name: String::new(),
+            textures: 1,
+            worst: crate::compat::games::Verdict::Native,
+            counts: Default::default(),
+        }
+    }
+
+    fn names(archive: &ArchiveInfo) -> Vec<&str> {
+        archive
+            .entries
+            .iter()
+            .map(|e| e.file_name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn duplicate_import_names_lists_each_clash_once_in_batch_order() {
+        let archive = archive_with(&["skin.dff", "a.txd"]);
+        let batch = prepared(&["new.col", "A.TXD", "skin.dff", "new.col", "a.txd"]);
+        assert_eq!(
+            Editor::duplicate_import_names(&archive, &batch.entries),
+            ["A.TXD", "skin.dff", "new.col"]
+        );
+        assert!(Editor::duplicate_import_names(&archive, &prepared(&["x.dff"]).entries).is_empty());
+    }
+
+    #[test]
+    fn prepared_import_replaces_rows_in_place_and_keeps_other_verdicts() {
+        let mut archive = archive_with(&["a.txd", "skin.txd", "b.txd"]);
+        archive.entries[1].selected = true;
+        archive.compat_report = Some(crate::compat::scan::ScanReport {
+            entry_verdicts: vec![verdict(0), verdict(1), verdict(2)],
+            ..Default::default()
+        });
+
+        let applied = Editor::apply_prepared_import(
+            &mut archive,
+            prepared(&["SKIN.txd", "new.col"]),
+            DuplicatePolicy::Replace,
+        );
+
+        assert_eq!(
+            applied,
+            ImportApplied {
+                added: 1,
+                replaced: 1,
+                skipped: 0,
+                shifted: false
+            }
+        );
+        assert_eq!(names(&archive), ["a.txd", "SKIN.txd", "b.txd", "new.col"]);
+        assert!(archive.entries[1].imported && archive.entries[1].selected);
+        let kept: Vec<_> = archive
+            .compat_report
+            .as_ref()
+            .unwrap()
+            .entry_verdicts
+            .iter()
+            .map(|verdict| verdict.entry_index)
+            .collect();
+        assert_eq!(kept, [0, 2]);
+        assert!(archive.dirty);
+        assert!(
+            archive
+                .logs
+                .iter()
+                .any(|log| log.contains("Replaced 1 existing entry"))
+        );
+    }
+
+    #[test]
+    fn prepared_import_replace_drops_duplicate_rows_and_shifted_report() {
+        let mut archive = archive_with(&["skin.dff", "a.txd", "SKIN.dff", "b.txd"]);
+        archive.compat_report = Some(crate::compat::scan::ScanReport::default());
+
+        let applied = Editor::apply_prepared_import(
+            &mut archive,
+            prepared(&["Skin.DFF", "new.col", "new.col"]),
+            DuplicatePolicy::Replace,
+        );
+
+        assert_eq!(
+            applied,
+            ImportApplied {
+                added: 1,
+                replaced: 2,
+                skipped: 0,
+                shifted: true
+            }
+        );
+        assert_eq!(names(&archive), ["Skin.DFF", "a.txd", "b.txd", "new.col"]);
+        assert!(archive.compat_report.is_none());
+    }
+
+    #[test]
+    fn prepared_import_skip_keeps_existing_rows_and_logs_each_skip() {
+        let mut archive = archive_with(&["skin.dff", "a.txd"]);
+        archive.compat_report = Some(crate::compat::scan::ScanReport {
+            entry_verdicts: vec![verdict(1)],
+            ..Default::default()
+        });
+
+        let applied = Editor::apply_prepared_import(
+            &mut archive,
+            prepared(&["skin.dff", "new.col", "NEW.col"]),
+            DuplicatePolicy::Skip,
+        );
+
+        assert_eq!(
+            applied,
+            ImportApplied {
+                added: 1,
+                replaced: 0,
+                skipped: 2,
+                shifted: false
+            }
+        );
+        assert_eq!(names(&archive), ["skin.dff", "a.txd", "new.col"]);
+        assert!(!archive.entries[0].imported);
+        assert_eq!(
+            archive
+                .logs
+                .iter()
+                .filter(|log| log.contains("an entry with this name already exists"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            archive.compat_report.as_ref().unwrap().entry_verdicts.len(),
+            1
+        );
+    }
 
     #[test]
     fn same_named_archives_from_different_paths_can_coexist() {

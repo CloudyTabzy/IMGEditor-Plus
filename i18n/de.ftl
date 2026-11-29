@@ -313,6 +313,22 @@ import-check-note = Importe werden in jedem Fall unverändert übernommen – da
 import-check-import-anyway = Trotzdem importieren
 import-check-cancel = Import abbrechen
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Dateien ersetzen oder überspringen
+import-duplicates-one = Ein Eintrag namens „{ $name }“ ist in diesem Archiv bereits vorhanden.
+import-duplicates-many =
+    { $count ->
+        [one] { $count } Datei hat denselben Namen wie ein Eintrag in diesem Archiv:
+       *[other] { $count } Dateien haben dieselben Namen wie Einträge in diesem Archiv:
+    }
+import-duplicates-more = …und { $count } weitere.
+import-duplicates-note = Die Spiele finden Einträge über ihren Namen, daher kann pro Name nur ein Eintrag verwendet werden. Beim Ersetzen behält der Eintrag seinen Platz in der Liste.
+import-duplicates-replace = Ersetzen
+import-duplicates-skip = Überspringen
+import-duplicates-replace-all = Alle ersetzen
+import-duplicates-skip-all = Alle überspringen
+
 ## Import folder dialog
 
 dialog-folder-import-title = Ordner importieren
@@ -543,6 +559,11 @@ toast-read-failed = { $name } konnte nicht gelesen werden: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Import abgebrochen.
+toast-import-replaced =
+    { $count ->
+        [one] { $count } vorhandener Eintrag wurde ersetzt.
+       *[other] { $count } vorhandene Einträge wurden ersetzt.
+    }
 toast-imported =
     { $count ->
         [one] { $count } Datei importiert.
@@ -957,7 +978,13 @@ entry-name-not-ascii = der Name enthält Zeichen, die die Spiele nicht lesen kö
 entry-name-too-long = der Name ist länger als { $limit } Bytes
 import-skip-no-extension = die Datei hat keine Erweiterung
 import-skip-not-file = keine reguläre Datei
+import-skip-duplicate = ein Eintrag mit diesem Namen ist bereits vorhanden
 log-import-skipped = { $name } übersprungen: { $reason }
+log-replaced-entries =
+    { $count ->
+        [one] { $count } vorhandener Eintrag ersetzt
+       *[other] { $count } vorhandene Einträge ersetzt
+    }
 toast-rename-rejected = Umbenennen nicht möglich: { $reason }
 
 ## Entry details: source and format summary

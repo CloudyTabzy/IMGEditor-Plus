@@ -10,8 +10,8 @@ use rayon::prelude::*;
 use crate::archive::{ArchiveInfo, EntryInfo, PackStats, ProgressInfo};
 use crate::i18n::t;
 use crate::parser::{
-    ImgParser, ImgVersion, ImportEntryResult, PcV1Parser, PcV2Parser, SECTOR_SIZE, Xbox360Parser,
-    import_entry_with_result, safe_entry_output_path, unique_output_path,
+    DuplicatePolicy, ImgParser, ImgVersion, ImportEntryResult, PcV1Parser, PcV2Parser, SECTOR_SIZE,
+    Xbox360Parser, import_entry_with_result, safe_entry_output_path, unique_output_path,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -106,12 +106,6 @@ impl FolderImportPlan {
     pub fn discovered_count(&self) -> usize {
         self.files.len() + self.scan_skipped.len()
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FolderDuplicatePolicy {
-    Skip,
-    Replace,
 }
 
 #[derive(Debug, Clone)]
@@ -258,14 +252,14 @@ impl PackTask {
 pub struct FolderImportTask {
     pub archive: ArchiveInfo,
     pub plan: FolderImportPlan,
-    pub duplicate_policy: FolderDuplicatePolicy,
+    pub duplicate_policy: DuplicatePolicy,
 }
 
 impl FolderImportTask {
     pub fn new(
         archive: ArchiveInfo,
         plan: FolderImportPlan,
-        duplicate_policy: FolderDuplicatePolicy,
+        duplicate_policy: DuplicatePolicy,
     ) -> Self {
         Self {
             archive,
@@ -316,14 +310,14 @@ impl FolderImportTask {
             let key = crate::collections::compact_to_lowercase(display_name.as_str());
             let duplicate = !seen_names.insert(key);
 
-            if duplicate && duplicate_policy == FolderDuplicatePolicy::Skip {
+            if duplicate && duplicate_policy == DuplicatePolicy::Skip {
                 summary.skipped += 1;
                 push_import_detail(
                     &mut summary,
                     t::folder_import_duplicate(display_name.as_str()),
                 );
             } else {
-                let replace = duplicate && duplicate_policy == FolderDuplicatePolicy::Replace;
+                let replace = duplicate && duplicate_policy == DuplicatePolicy::Replace;
                 match import_entry_with_result(&mut archive, path, replace) {
                     Ok(ImportEntryResult::Imported(placement)) => {
                         summary.imported += 1;
@@ -962,7 +956,7 @@ mod tests {
         let mut archive = ArchiveInfo::new("test", true, ImgVersion::One);
         archive.entries.push(EntryInfo::new("existing.dff"));
         let plan = scan_import_folder(dir.path(), &archive).unwrap();
-        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Skip)
+        let outcome = FolderImportTask::new(archive, plan, DuplicatePolicy::Skip)
             .run_blocking()
             .unwrap();
 
@@ -1004,7 +998,7 @@ mod tests {
         let mut archive = ArchiveInfo::new("test", true, ImgVersion::One);
         archive.entries.push(EntryInfo::new("existing.dff"));
         let plan = scan_import_folder(dir.path(), &archive).unwrap();
-        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Replace)
+        let outcome = FolderImportTask::new(archive, plan, DuplicatePolicy::Replace)
             .run_blocking()
             .unwrap();
 
@@ -1052,7 +1046,7 @@ mod tests {
             ..Default::default()
         });
         let plan = scan_import_folder(dir.path(), &archive).unwrap();
-        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Replace)
+        let outcome = FolderImportTask::new(archive, plan, DuplicatePolicy::Replace)
             .run_blocking()
             .unwrap();
 
@@ -1090,7 +1084,7 @@ mod tests {
         }
         archive.compat_report = Some(crate::compat::scan::ScanReport::default());
         let plan = scan_import_folder(dir.path(), &archive).unwrap();
-        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Replace)
+        let outcome = FolderImportTask::new(archive, plan, DuplicatePolicy::Replace)
             .run_blocking()
             .unwrap();
 

@@ -50,6 +50,15 @@ pub enum ImportEntryResult {
     Skipped { reason: String },
 }
 
+/// What an import does with a file named like an entry already in the
+/// archive. The games look entries up by exact name, so the choice is
+/// between the two files, never keeping both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicatePolicy {
+    Skip,
+    Replace,
+}
+
 /// Where an imported entry landed in the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportPlacement {

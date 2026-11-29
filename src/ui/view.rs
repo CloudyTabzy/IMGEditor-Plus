@@ -11,8 +11,7 @@ use crate::i18n::t;
 use crate::inspector::animation::ClipId;
 use crate::inspector::scene3d::camera::BaseOrientation;
 use crate::inspector::scene3d::pipeline::RenderFlags;
-use crate::parser::{EntryInspection, ImgVersion};
-use crate::tasks::FolderDuplicatePolicy;
+use crate::parser::{DuplicatePolicy, EntryInspection, ImgVersion};
 use crate::ui::app::{
     App, EntryAction, InspectorTab, Message, Pane, RippleTarget, TextureSnapshot,
     is_animation_group_name, renderable_model_kind,
@@ -2910,6 +2909,7 @@ pub fn build(app: &App) -> Element<'_, Message> {
         build_unsupported(app),
         build_folder_import(app),
         build_import_preflight(app),
+        build_import_duplicates(app),
         build_save_report(app),
         build_unsaved_dialog(app),
         build_update_status(app),
@@ -3885,6 +3885,70 @@ fn build_import_preflight(app: &App) -> Option<Element<'_, Message>> {
     ))
 }
 
+/// Duplicate-names dialog: some imported files are named like entries
+/// already in the archive (or like each other), and the games load
+/// entries by name, so each clash is either replaced or skipped.
+fn build_import_duplicates(app: &App) -> Option<Element<'_, Message>> {
+    const LISTED: usize = 12;
+    let pending = app.pending_duplicates.front()?;
+    let single = pending.names.len() == 1;
+
+    let mut body = Column::new().spacing(4).width(Length::Fill);
+    if single {
+        body = body.push(fonts::body_wrapped(t::import_duplicates_one(
+            pending.names[0].as_str(),
+        )));
+    } else {
+        body = body.push(fonts::body_wrapped(t::import_duplicates_many(
+            pending.names.len(),
+        )));
+        let mut lines = Column::new().spacing(2).width(Length::Fill);
+        for name in pending.names.iter().take(LISTED) {
+            lines = lines.push(
+                fonts::strong(name.as_str()).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
+        if pending.names.len() > LISTED {
+            lines = lines.push(fonts::caption(t::import_duplicates_more(
+                pending.names.len() - LISTED,
+            )));
+        }
+        body = body
+            .push(Space::new().height(Length::Fixed(4.0)))
+            .push(lines);
+    }
+
+    let (replace, skip) = if single {
+        (t::import_duplicates_replace(), t::import_duplicates_skip())
+    } else {
+        (
+            t::import_duplicates_replace_all(),
+            t::import_duplicates_skip_all(),
+        )
+    };
+    let body = body
+        .push(Space::new().height(Length::Fixed(4.0)))
+        .push(fonts::caption_wrapped(t::import_duplicates_note()))
+        .push(Space::new().height(Length::Fixed(8.0)))
+        .push(
+            row![
+                button(fonts::body(replace))
+                    .on_press(Message::ResolveImportDuplicates(DuplicatePolicy::Replace))
+                    .style(button::primary),
+                button(fonts::body(skip))
+                    .on_press(Message::ResolveImportDuplicates(DuplicatePolicy::Skip)),
+                button(fonts::body(t::import_check_cancel()))
+                    .on_press(Message::CancelImportDuplicates),
+            ]
+            .spacing(8),
+        );
+
+    Some(modal_box(
+        t::dialog_import_duplicates_title(),
+        container(body).width(Length::Fixed(440.0)),
+    ))
+}
+
 fn build_folder_import(app: &App) -> Option<Element<'_, Message>> {
     let (_, plan) = app.pending_folder_import.as_ref()?;
     let duplicate_text = if plan.duplicate_count == 0 {
@@ -3904,13 +3968,13 @@ fn build_folder_import(app: &App) -> Option<Element<'_, Message>> {
         } else {
             t::folder_import_skip_duplicates()
         }))
-        .on_press(Message::ConfirmFolderImport(FolderDuplicatePolicy::Skip))
+        .on_press(Message::ConfirmFolderImport(DuplicatePolicy::Skip))
         .style(button::primary),
     );
     if plan.duplicate_count > 0 {
         actions = actions.push(
             button(fonts::body(t::folder_import_replace_duplicates()))
-                .on_press(Message::ConfirmFolderImport(FolderDuplicatePolicy::Replace)),
+                .on_press(Message::ConfirmFolderImport(DuplicatePolicy::Replace)),
         );
     }
     actions =

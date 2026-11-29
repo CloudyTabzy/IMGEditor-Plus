@@ -232,6 +232,18 @@ import-check-note = Impor tetap apa adanya — format hanya penting jika game ha
 import-check-import-anyway = Tetap impor
 import-check-cancel = Batalkan impor
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Ganti atau lewati berkas
+import-duplicates-one = Entri bernama “{ $name }” sudah ada di arsip ini.
+import-duplicates-many = { $count } berkas memiliki nama yang sama dengan entri yang sudah ada di arsip ini:
+import-duplicates-more = …dan { $count } lainnya.
+import-duplicates-note = Game mencari entri berdasarkan nama, jadi hanya satu entri per nama yang dapat digunakan. Saat diganti, entri tetap berada di posisinya dalam daftar.
+import-duplicates-replace = Ganti
+import-duplicates-skip = Lewati
+import-duplicates-replace-all = Ganti semua
+import-duplicates-skip-all = Lewati semua
+
 ## Import folder dialog
 
 dialog-folder-import-title = Impor folder
@@ -418,6 +430,7 @@ toast-read-failed = Gagal membaca { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Impor dibatalkan.
+toast-import-replaced = { $count } entri yang sudah ada diganti.
 toast-imported = { $count } berkas diimpor.
 toast-imported-unchecked = { $count } berkas diimpor — target validator belum ditetapkan, format tidak diperiksa.
 toast-imported-with-skipped = { $count } berkas diimpor ({ $skipped } dilewati — lihat log arsip).
@@ -737,7 +750,9 @@ entry-name-not-ascii = nama berisi karakter yang tidak dapat dibaca game (gunaka
 entry-name-too-long = nama melebihi { $limit } byte
 import-skip-no-extension = berkas tidak memiliki ekstensi
 import-skip-not-file = bukan berkas biasa
+import-skip-duplicate = entri dengan nama ini sudah ada
 log-import-skipped = { $name } dilewati: { $reason }
+log-replaced-entries = { $count } entri yang sudah ada diganti
 toast-rename-rejected = Tidak dapat mengganti nama: { $reason }
 
 ## Entry details: source and format summary

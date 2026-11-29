@@ -305,6 +305,22 @@ import-check-note = La importación se hace tal cual en ambos casos; el formato 
 import-check-import-anyway = Importar de todos modos
 import-check-cancel = Cancelar importación
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Reemplazar u omitir archivos
+import-duplicates-one = Ya existe una entrada llamada «{ $name }» en este archivo.
+import-duplicates-many =
+    { $count ->
+        [one] { $count } archivo tiene el mismo nombre que una entrada de este archivo:
+       *[other] { $count } archivos tienen el mismo nombre que entradas de este archivo:
+    }
+import-duplicates-more = …y { $count } más.
+import-duplicates-note = Los juegos buscan las entradas por nombre, así que solo se puede usar una entrada por nombre. Al reemplazar, la entrada conserva su lugar en la lista.
+import-duplicates-replace = Reemplazar
+import-duplicates-skip = Omitir
+import-duplicates-replace-all = Reemplazar todos
+import-duplicates-skip-all = Omitir todos
+
 ## Import folder dialog
 
 dialog-folder-import-title = Importar carpeta
@@ -533,6 +549,11 @@ toast-read-failed = No se pudo leer { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Importación cancelada.
+toast-import-replaced =
+    { $count ->
+        [one] Se reemplazó { $count } entrada existente.
+       *[other] Se reemplazaron { $count } entradas existentes.
+    }
 toast-imported =
     { $count ->
         [one] Se importó { $count } archivo.
@@ -943,7 +964,13 @@ entry-name-not-ascii = el nombre tiene caracteres que los juegos no pueden leer 
 entry-name-too-long = el nombre supera los { $limit } bytes
 import-skip-no-extension = el archivo no tiene extensión
 import-skip-not-file = no es un archivo normal
+import-skip-duplicate = ya existe una entrada con este nombre
 log-import-skipped = Se omitió { $name }: { $reason }
+log-replaced-entries =
+    { $count ->
+        [one] Se reemplazó { $count } entrada existente
+       *[other] Se reemplazaron { $count } entradas existentes
+    }
 toast-rename-rejected = No se puede cambiar el nombre: { $reason }
 
 ## Entry details: source and format summary

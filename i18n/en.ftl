@@ -315,6 +315,22 @@ import-check-note = Imports are verbatim either way - the format only matters if
 import-check-import-anyway = Import anyway
 import-check-cancel = Cancel import
 
+## Duplicate names on import
+
+dialog-import-duplicates-title = Replace or skip files
+import-duplicates-one = An entry named '{ $name }' already exists in this archive.
+import-duplicates-many =
+    { $count ->
+        [one] { $count } file has the same name as an entry already in this archive:
+       *[other] { $count } files have the same names as entries already in this archive:
+    }
+import-duplicates-more = …and { $count } more.
+import-duplicates-note = The games find entries by name, so only one entry per name can be used. Replacing keeps the entry's place in the list.
+import-duplicates-replace = Replace
+import-duplicates-skip = Skip
+import-duplicates-replace-all = Replace all
+import-duplicates-skip-all = Skip all
+
 ## Import folder dialog
 
 dialog-folder-import-title = Import folder
@@ -545,6 +561,11 @@ toast-read-failed = Failed to read { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Import cancelled.
+toast-import-replaced =
+    { $count ->
+        [one] { $count } existing entry was replaced.
+       *[other] { $count } existing entries were replaced.
+    }
 toast-imported =
     { $count ->
         [one] Imported { $count } file.
@@ -964,7 +985,13 @@ entry-name-not-ascii = the name has characters the games cannot read (use A–Z,
 entry-name-too-long = the name is longer than { $limit } bytes
 import-skip-no-extension = the file has no extension
 import-skip-not-file = not a regular file
+import-skip-duplicate = an entry with this name already exists
 log-import-skipped = Skipped { $name }: { $reason }
+log-replaced-entries =
+    { $count ->
+        [one] Replaced { $count } existing entry
+       *[other] Replaced { $count } existing entries
+    }
 toast-rename-rejected = Cannot rename: { $reason }
 
 ## Entry details: source and format summary
