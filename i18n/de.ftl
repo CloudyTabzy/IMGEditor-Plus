@@ -317,18 +317,17 @@ import-check-cancel = Import abbrechen
 ## Duplicate names on import
 
 dialog-import-duplicates-title = Dateien ersetzen oder überspringen
-import-duplicates-one = Ein Eintrag namens „{ $name }“ ist in diesem Archiv bereits vorhanden.
-import-duplicates-many =
+import-duplicates-intro =
     { $count ->
-        [one] { $count } Datei hat denselben Namen wie ein Eintrag in diesem Archiv:
-       *[other] { $count } Dateien haben dieselben Namen wie Einträge in diesem Archiv:
+        [one] { $count } Datei hat denselben Namen wie ein Eintrag in diesem Archiv. Lass sie angehakt, um den Eintrag zu ersetzen, oder entferne den Haken, um die Datei zu überspringen.
+       *[other] { $count } Dateien haben dieselben Namen wie Einträge in diesem Archiv. Angehakte Dateien ersetzen ihren Eintrag, die übrigen werden übersprungen.
     }
-import-duplicates-more = …und { $count } weitere.
+import-duplicates-select-all = Alle ersetzen
+import-duplicates-sizes = Aktuell: { $existing } • Neu: { $incoming } ({ $change })
+import-duplicates-same-size = gleiche Größe
+import-duplicates-tally = Ersetzen: { $replace }, überspringen: { $skip }
 import-duplicates-note = Die Spiele finden Einträge über ihren Namen, daher kann pro Name nur ein Eintrag verwendet werden. Beim Ersetzen behält der Eintrag seinen Platz in der Liste.
-import-duplicates-replace = Ersetzen
-import-duplicates-skip = Überspringen
-import-duplicates-replace-all = Alle ersetzen
-import-duplicates-skip-all = Alle überspringen
+import-duplicates-continue = Weiter
 
 ## Import folder dialog
 

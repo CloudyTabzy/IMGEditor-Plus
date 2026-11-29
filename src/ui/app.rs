@@ -494,9 +494,16 @@ pub enum Message {
         on_duplicate: Option<DuplicatePolicy>,
         result: Result<crate::parser::PreparedImportBatch, String>,
     },
-    /// The user chose what to do with the files in the front
+    /// Tick (replace) or untick (skip) one file in the front
     /// duplicate-names dialog.
-    ResolveImportDuplicates(DuplicatePolicy),
+    ToggleImportDuplicate {
+        index: usize,
+        replace: bool,
+    },
+    /// Tick or untick every file in the front duplicate-names dialog.
+    ToggleAllImportDuplicates(bool),
+    /// Continue the front duplicate-names dialog with its ticks.
+    ResolveImportDuplicates,
     /// The user cancelled the import at the duplicate-names dialog.
     CancelImportDuplicates,
     ImportFolder,
@@ -1114,8 +1121,8 @@ pub struct PendingDuplicates {
     pub target: ImportTarget,
     pub checked: bool,
     pub batch: crate::parser::PreparedImportBatch,
-    /// The colliding names, once each, in batch order.
-    pub names: Vec<String>,
+    /// The colliding names, once each, in batch order, with the ticks.
+    pub conflicts: Vec<crate::editor::DuplicateImport>,
 }
 
 impl PendingImport {
@@ -2114,18 +2121,24 @@ impl App {
             pending.batch.entries.extend(batch.entries);
             pending.batch.logs.extend(batch.logs);
             pending.batch.skipped += batch.skipped;
-            pending.names = Editor::duplicate_import_names(archive, &pending.batch.entries);
+            let mut conflicts = Editor::duplicate_imports(archive, &pending.batch.entries);
+            for conflict in &mut conflicts {
+                if let Some(earlier) = pending.conflicts.iter().find(|c| c.key == conflict.key) {
+                    conflict.replace = earlier.replace;
+                }
+            }
+            pending.conflicts = conflicts;
             return Task::none();
         }
-        let names = Editor::duplicate_import_names(archive, &batch.entries);
-        if names.is_empty() {
-            return self.apply_import(index, batch, checked, DuplicatePolicy::Skip);
+        let conflicts = Editor::duplicate_imports(archive, &batch.entries);
+        if conflicts.is_empty() {
+            return self.apply_import(index, batch, checked, |_| false);
         }
         self.pending_duplicates.push_back(PendingDuplicates {
             target,
             checked,
             batch,
-            names,
+            conflicts,
         });
         Task::none()
     }
@@ -2135,12 +2148,12 @@ impl App {
         index: usize,
         batch: crate::parser::PreparedImportBatch,
         checked: bool,
-        policy: DuplicatePolicy,
+        replace: impl Fn(&str) -> bool,
     ) -> Task<Message> {
         let prepared_skips = batch.skipped;
         let applied = {
             let archive = &mut self.editor.archives_mut()[index];
-            let applied = Editor::apply_prepared_import(archive, batch, policy);
+            let applied = Editor::apply_prepared_import(archive, batch, replace);
             if applied.imported() > 0 {
                 archive.update_selected_list(&self.search, self.config.literal_file_types);
                 Self::adopt_target(&self.config, archive);
@@ -5278,11 +5291,31 @@ impl App {
                     return Task::none();
                 };
                 match on_duplicate {
-                    Some(policy) => self.apply_import(index, batch, checked, policy),
+                    Some(policy) => self.apply_import(index, batch, checked, move |_| {
+                        policy == DuplicatePolicy::Replace
+                    }),
                     None => self.apply_import_or_ask(index, target, checked, batch),
                 }
             }
-            Message::ResolveImportDuplicates(policy) => {
+            Message::ToggleImportDuplicate { index, replace } => {
+                if let Some(conflict) = self
+                    .pending_duplicates
+                    .front_mut()
+                    .and_then(|pending| pending.conflicts.get_mut(index))
+                {
+                    conflict.replace = replace;
+                }
+                Task::none()
+            }
+            Message::ToggleAllImportDuplicates(replace) => {
+                if let Some(pending) = self.pending_duplicates.front_mut() {
+                    for conflict in &mut pending.conflicts {
+                        conflict.replace = replace;
+                    }
+                }
+                Task::none()
+            }
+            Message::ResolveImportDuplicates => {
                 let Some(pending) = self.pending_duplicates.pop_front() else {
                     return Task::none();
                 };
@@ -5290,7 +5323,15 @@ impl App {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
-                self.apply_import(index, pending.batch, pending.checked, policy)
+                let replacing: crate::collections::HashSet<compact_str::CompactString> = pending
+                    .conflicts
+                    .into_iter()
+                    .filter(|conflict| conflict.replace)
+                    .map(|conflict| conflict.key)
+                    .collect();
+                self.apply_import(index, pending.batch, pending.checked, move |name| {
+                    replacing.contains(name)
+                })
             }
             Message::CancelImportDuplicates => {
                 if self.pending_duplicates.pop_front().is_some() {
@@ -13657,6 +13698,14 @@ mod tests {
             .collect()
     }
 
+    fn conflict_names(app: &App) -> Vec<&str> {
+        app.pending_duplicates[0]
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.name.as_str())
+            .collect()
+    }
+
     fn entry_names(app: &App) -> Vec<String> {
         app.editor.archives()[0]
             .entries
@@ -13686,13 +13735,16 @@ mod tests {
             .pending_duplicates
             .front()
             .expect("a name clash must open the dialog");
-        assert_eq!(pending.names, ["first.dff"]);
+        assert_eq!(conflict_names(&app), ["first.dff"]);
+        let conflict = &pending.conflicts[0];
+        assert!(conflict.replace, "files start ticked for replacement");
+        assert_eq!(
+            (conflict.existing_bytes, conflict.incoming_bytes),
+            (0, 2048)
+        );
         assert!(app.modal_open());
 
-        run_message_waves(
-            &mut app,
-            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
-        );
+        run_message_waves(&mut app, vec![Message::ResolveImportDuplicates]);
 
         assert!(app.pending_duplicates.is_empty());
         assert_eq!(entry_names(&app), ["first.dff", "second.txd", "new.txd"]);
@@ -13722,7 +13774,10 @@ mod tests {
         );
         run_message_waves(
             &mut app,
-            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Skip)],
+            vec![
+                Message::ToggleAllImportDuplicates(false),
+                Message::ResolveImportDuplicates,
+            ],
         );
 
         assert_eq!(entry_names(&app), ["first.dff", "second.txd", "new.txd"]);
@@ -13730,6 +13785,41 @@ mod tests {
         let toast = app.toast.as_deref().unwrap_or_default();
         assert!(
             toast.contains("Imported 1 file") && toast.contains("1 skipped"),
+            "unexpected toast: {toast}"
+        );
+    }
+
+    #[test]
+    fn unticked_files_are_skipped_and_ticks_survive_a_merged_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "second.txd"]);
+        let mut app = test_app_with_entries();
+
+        run_message_waves(&mut app, vec![Message::FilesDropped(paths[0].clone())]);
+        let _ = app.update(Message::ToggleImportDuplicate {
+            index: 0,
+            replace: false,
+        });
+        run_message_waves(&mut app, vec![Message::FilesDropped(paths[1].clone())]);
+
+        assert_eq!(app.pending_duplicates.len(), 1);
+        let ticks: Vec<_> = app.pending_duplicates[0]
+            .conflicts
+            .iter()
+            .map(|conflict| (conflict.name.as_str(), conflict.replace))
+            .collect();
+        assert_eq!(ticks, [("first.dff", false), ("second.txd", true)]);
+
+        run_message_waves(&mut app, vec![Message::ResolveImportDuplicates]);
+
+        let entries = &app.editor.archives()[0].entries;
+        assert!(!entries[0].imported, "the unticked file was skipped");
+        assert!(entries[1].imported, "the ticked file replaced its entry");
+        let toast = app.toast.as_deref().unwrap_or_default();
+        assert!(
+            toast.contains("Imported 1 file")
+                && toast.contains("1 skipped")
+                && toast.contains("1 existing entry was replaced."),
             "unexpected toast: {toast}"
         );
     }
@@ -13767,11 +13857,8 @@ mod tests {
         }
 
         assert_eq!(app.pending_duplicates.len(), 1);
-        assert_eq!(app.pending_duplicates[0].names, ["first.dff", "second.txd"]);
-        run_message_waves(
-            &mut app,
-            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
-        );
+        assert_eq!(conflict_names(&app), ["first.dff", "second.txd"]);
+        run_message_waves(&mut app, vec![Message::ResolveImportDuplicates]);
         assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
         assert!(
             app.editor.archives()[0]
@@ -13803,11 +13890,8 @@ mod tests {
             &mut app,
             paths.into_iter().map(Message::FilesDropped).collect(),
         );
-        assert_eq!(app.pending_duplicates[0].names, ["SKIN.dff"]);
-        run_message_waves(
-            &mut app,
-            vec![Message::ResolveImportDuplicates(DuplicatePolicy::Replace)],
-        );
+        assert_eq!(conflict_names(&app), ["SKIN.dff"]);
+        run_message_waves(&mut app, vec![Message::ResolveImportDuplicates]);
 
         assert_eq!(entry_names(&app), ["first.dff", "second.txd", "SKIN.dff"]);
         assert_eq!(

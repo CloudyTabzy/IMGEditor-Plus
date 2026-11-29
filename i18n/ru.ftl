@@ -256,14 +256,13 @@ import-check-cancel = Отменить импорт
 ## Duplicate names on import
 
 dialog-import-duplicates-title = Заменить или пропустить файлы
-import-duplicates-one = Запись с именем «{ $name }» уже есть в этом архиве.
-import-duplicates-many = Файлов с теми же именами, что и у записей в этом архиве: { $count }
-import-duplicates-more = …и ещё { $count }.
+import-duplicates-intro = Файлов с теми же именами, что и у записей в этом архиве: { $count }. Отмеченные файлы заменят свои записи, неотмеченные будут пропущены.
+import-duplicates-select-all = Заменить все
+import-duplicates-sizes = Сейчас: { $existing } • Новый: { $incoming } ({ $change })
+import-duplicates-same-size = тот же размер
+import-duplicates-tally = Заменить: { $replace }, пропустить: { $skip }
 import-duplicates-note = Игры находят записи по имени, поэтому из записей с одним именем может использоваться только одна. При замене запись сохраняет своё место в списке.
-import-duplicates-replace = Заменить
-import-duplicates-skip = Пропустить
-import-duplicates-replace-all = Заменить все
-import-duplicates-skip-all = Пропустить все
+import-duplicates-continue = Продолжить
 
 ## Import folder dialog
 

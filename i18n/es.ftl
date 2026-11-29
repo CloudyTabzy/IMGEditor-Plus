@@ -309,18 +309,17 @@ import-check-cancel = Cancelar importación
 ## Duplicate names on import
 
 dialog-import-duplicates-title = Reemplazar u omitir archivos
-import-duplicates-one = Ya existe una entrada llamada «{ $name }» en este archivo.
-import-duplicates-many =
+import-duplicates-intro =
     { $count ->
-        [one] { $count } archivo tiene el mismo nombre que una entrada de este archivo:
-       *[other] { $count } archivos tienen el mismo nombre que entradas de este archivo:
+        [one] { $count } archivo tiene el mismo nombre que una entrada de este archivo. Déjalo marcado para reemplazar la entrada o desmárcalo para omitirlo.
+       *[other] { $count } archivos tienen el mismo nombre que entradas de este archivo. Los marcados reemplazan su entrada; los desmarcados se omiten.
     }
-import-duplicates-more = …y { $count } más.
+import-duplicates-select-all = Reemplazar todos
+import-duplicates-sizes = Actual: { $existing } • Nuevo: { $incoming } ({ $change })
+import-duplicates-same-size = mismo tamaño
+import-duplicates-tally = Reemplazar: { $replace }, omitir: { $skip }
 import-duplicates-note = Los juegos buscan las entradas por nombre, así que solo se puede usar una entrada por nombre. Al reemplazar, la entrada conserva su lugar en la lista.
-import-duplicates-replace = Reemplazar
-import-duplicates-skip = Omitir
-import-duplicates-replace-all = Reemplazar todos
-import-duplicates-skip-all = Omitir todos
+import-duplicates-continue = Continuar
 
 ## Import folder dialog
 

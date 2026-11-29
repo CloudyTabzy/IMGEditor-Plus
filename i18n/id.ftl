@@ -236,14 +236,13 @@ import-check-cancel = Batalkan impor
 ## Duplicate names on import
 
 dialog-import-duplicates-title = Ganti atau lewati berkas
-import-duplicates-one = Entri bernama “{ $name }” sudah ada di arsip ini.
-import-duplicates-many = { $count } berkas memiliki nama yang sama dengan entri yang sudah ada di arsip ini:
-import-duplicates-more = …dan { $count } lainnya.
+import-duplicates-intro = { $count } berkas memiliki nama yang sama dengan entri yang sudah ada di arsip ini. Berkas yang dicentang akan mengganti entrinya; yang tidak dicentang akan dilewati.
+import-duplicates-select-all = Ganti semua
+import-duplicates-sizes = Saat ini: { $existing } • Baru: { $incoming } ({ $change })
+import-duplicates-same-size = ukuran sama
+import-duplicates-tally = Diganti: { $replace }, dilewati: { $skip }
 import-duplicates-note = Game mencari entri berdasarkan nama, jadi hanya satu entri per nama yang dapat digunakan. Saat diganti, entri tetap berada di posisinya dalam daftar.
-import-duplicates-replace = Ganti
-import-duplicates-skip = Lewati
-import-duplicates-replace-all = Ganti semua
-import-duplicates-skip-all = Lewati semua
+import-duplicates-continue = Lanjutkan
 
 ## Import folder dialog
 

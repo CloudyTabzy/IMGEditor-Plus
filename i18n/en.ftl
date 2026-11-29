@@ -319,18 +319,17 @@ import-check-cancel = Cancel import
 ## Duplicate names on import
 
 dialog-import-duplicates-title = Replace or skip files
-import-duplicates-one = An entry named '{ $name }' already exists in this archive.
-import-duplicates-many =
+import-duplicates-intro =
     { $count ->
-        [one] { $count } file has the same name as an entry already in this archive:
-       *[other] { $count } files have the same names as entries already in this archive:
+        [one] { $count } file has the same name as an entry already in this archive. Leave it ticked to replace the entry, or untick it to skip the file.
+       *[other] { $count } files have the same names as entries already in this archive. Ticked files replace their entry; unticked files are skipped.
     }
-import-duplicates-more = …and { $count } more.
+import-duplicates-select-all = Replace all
+import-duplicates-sizes = Current: { $existing } • New: { $incoming } ({ $change })
+import-duplicates-same-size = same size
+import-duplicates-tally = { $replace } to replace, { $skip } to skip
 import-duplicates-note = The games find entries by name, so only one entry per name can be used. Replacing keeps the entry's place in the list.
-import-duplicates-replace = Replace
-import-duplicates-skip = Skip
-import-duplicates-replace-all = Replace all
-import-duplicates-skip-all = Skip all
+import-duplicates-continue = Continue
 
 ## Import folder dialog
 

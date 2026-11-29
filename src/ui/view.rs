@@ -3885,58 +3885,94 @@ fn build_import_preflight(app: &App) -> Option<Element<'_, Message>> {
     ))
 }
 
+/// Size text matching the entry table, which lists whole KB for the
+/// sector-sized entries an archive stores.
+fn listed_size_label(bytes: u64) -> String {
+    if bytes.is_multiple_of(1024) {
+        t::table_size_kb(bytes / 1024)
+    } else {
+        crate::ui::app::format_byte_count(bytes)
+    }
+}
+
+fn size_change_label(existing: u64, incoming: u64) -> String {
+    match incoming.cmp(&existing) {
+        std::cmp::Ordering::Equal => t::import_duplicates_same_size(),
+        std::cmp::Ordering::Greater => format!("+{}", listed_size_label(incoming - existing)),
+        std::cmp::Ordering::Less => format!("\u{2212}{}", listed_size_label(existing - incoming)),
+    }
+}
+
 /// Duplicate-names dialog: some imported files are named like entries
 /// already in the archive (or like each other), and the games load
-/// entries by name, so each clash is either replaced or skipped.
+/// entries by name. Each file is ticked to replace its entry or unticked
+/// to be skipped, with both sizes shown to tell the versions apart.
 fn build_import_duplicates(app: &App) -> Option<Element<'_, Message>> {
-    const LISTED: usize = 12;
+    const ROW_HEIGHT: f32 = 44.0;
+    const LIST_MAX_HEIGHT: f32 = 300.0;
     let pending = app.pending_duplicates.front()?;
-    let single = pending.names.len() == 1;
+    let conflicts = &pending.conflicts;
+    let replacing = conflicts.iter().filter(|conflict| conflict.replace).count();
 
-    let mut body = Column::new().spacing(4).width(Length::Fill);
-    if single {
-        body = body.push(fonts::body_wrapped(t::import_duplicates_one(
-            pending.names[0].as_str(),
-        )));
-    } else {
-        body = body.push(fonts::body_wrapped(t::import_duplicates_many(
-            pending.names.len(),
-        )));
-        let mut lines = Column::new().spacing(2).width(Length::Fill);
-        for name in pending.names.iter().take(LISTED) {
-            lines = lines.push(
-                fonts::strong(name.as_str()).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            );
-        }
-        if pending.names.len() > LISTED {
-            lines = lines.push(fonts::caption(t::import_duplicates_more(
-                pending.names.len() - LISTED,
-            )));
-        }
-        body = body
-            .push(Space::new().height(Length::Fixed(4.0)))
-            .push(lines);
+    let mut rows = Column::new().spacing(6).width(Length::Fill);
+    for (index, conflict) in conflicts.iter().enumerate() {
+        let sizes = t::import_duplicates_sizes(
+            listed_size_label(conflict.existing_bytes),
+            listed_size_label(conflict.incoming_bytes),
+            size_change_label(conflict.existing_bytes, conflict.incoming_bytes),
+        );
+        rows = rows.push(
+            row![
+                checkbox(conflict.replace)
+                    .on_toggle(move |replace| Message::ToggleImportDuplicate { index, replace }),
+                column![
+                    fonts::strong(conflict.name.as_str())
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    fonts::caption_wrapped(sizes),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
     }
+    let list_height = (conflicts.len() as f32 * ROW_HEIGHT).min(LIST_MAX_HEIGHT);
 
-    let (replace, skip) = if single {
-        (t::import_duplicates_replace(), t::import_duplicates_skip())
-    } else {
-        (
-            t::import_duplicates_replace_all(),
-            t::import_duplicates_skip_all(),
-        )
-    };
+    let mut body = Column::new()
+        .spacing(4)
+        .width(Length::Fill)
+        .push(fonts::body_wrapped(t::import_duplicates_intro(
+            conflicts.len(),
+        )))
+        .push(Space::new().height(Length::Fixed(4.0)));
+    if conflicts.len() > 1 {
+        body = body
+            .push(
+                checkbox(replacing == conflicts.len())
+                    .label(t::import_duplicates_select_all())
+                    .on_toggle(Message::ToggleAllImportDuplicates),
+            )
+            .push(Space::new().height(Length::Fixed(2.0)));
+    }
     let body = body
+        .push(
+            Scrollable::new(rows)
+                .height(Length::Fixed(list_height))
+                .width(Length::Fill),
+        )
         .push(Space::new().height(Length::Fixed(4.0)))
+        .push(fonts::caption_wrapped(t::import_duplicates_tally(
+            replacing,
+            conflicts.len() - replacing,
+        )))
         .push(fonts::caption_wrapped(t::import_duplicates_note()))
         .push(Space::new().height(Length::Fixed(8.0)))
         .push(
             row![
-                button(fonts::body(replace))
-                    .on_press(Message::ResolveImportDuplicates(DuplicatePolicy::Replace))
+                button(fonts::body(t::import_duplicates_continue()))
+                    .on_press(Message::ResolveImportDuplicates)
                     .style(button::primary),
-                button(fonts::body(skip))
-                    .on_press(Message::ResolveImportDuplicates(DuplicatePolicy::Skip)),
                 button(fonts::body(t::import_check_cancel()))
                     .on_press(Message::CancelImportDuplicates),
             ]
@@ -3945,7 +3981,7 @@ fn build_import_duplicates(app: &App) -> Option<Element<'_, Message>> {
 
     Some(modal_box(
         t::dialog_import_duplicates_title(),
-        container(body).width(Length::Fixed(440.0)),
+        container(body).width(Length::Fixed(460.0)),
     ))
 }
 
@@ -5336,6 +5372,14 @@ fn empty_state() -> Element<'static, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_size_labels_match_the_table_and_sign_the_change() {
+        assert_eq!(listed_size_label(30 * 1024), "30 KB");
+        assert_eq!(size_change_label(2048, 6144), "+4 KB");
+        assert_eq!(size_change_label(6144, 2048), "\u{2212}4 KB");
+        assert_eq!(size_change_label(2048, 2048), "same size");
+    }
 
     #[test]
     fn tab_labels_disambiguate_duplicate_names() {
