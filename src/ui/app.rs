@@ -5633,6 +5633,9 @@ impl App {
                     self.pending_import = None;
                     return Task::none();
                 }
+                if self.pending_folder_import.take().is_some() {
+                    return Task::none();
+                }
                 if self.pending_save.is_some() {
                     self.pending_save = None;
                     self.close_after_save = None;
@@ -11857,6 +11860,24 @@ mod tests {
         let _ = app.update(Message::ClearSelection);
         assert!(app.pending_save.is_none());
         assert!(app.close_after_save.is_none());
+
+        // Folder import: Escape cancels before anything is imported.
+        app.pending_folder_import = Some((
+            0,
+            FolderImportPlan {
+                folder: std::path::PathBuf::from("mods"),
+                files: vec![std::path::PathBuf::from("mods/a.dff")],
+                scan_skipped: Vec::new(),
+                duplicate_count: 0,
+                total_bytes: 1,
+                target_archive_name: app.editor.archives()[0].file_name.clone(),
+                target_archive_path: None,
+            },
+        ));
+        assert!(app.modal_open());
+        let _ = app.update(Message::ClearSelection);
+        assert!(app.pending_folder_import.is_none());
+        assert_eq!(app.editor.archives()[0].entries.len(), 2);
     }
 
     #[test]
