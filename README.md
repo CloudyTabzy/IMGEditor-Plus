@@ -1,4 +1,4 @@
-# 🎮 IMG Editor Plus v4.18.1
+# 🎮 IMG Editor Plus v4.19.0
 
 A **pure Rust** desktop editor for GTA and Bully IMG archives — built for **speed**, **safety**, and a modern workflow.
 
@@ -29,7 +29,7 @@ A **pure Rust** desktop editor for GTA and Bully IMG archives — built for **sp
 
 ### 📁 Archive Management & I/O
 - **Supported formats** — IMG v1 (GTA III, Vice City, Bully PC & Xbox 360 big-endian `.dir`/`.img`) and IMG v2 (GTA San Andreas).
-- **Full editing workflow** — Create, Open, Save, Save As, Pack, multi-tab editing (middle-click to close), inline rename, single/folder/replace import, and multi-file drag-and-drop import from Explorer.
+- **Full editing workflow** — Create, Open, Save, Save As, Pack, multi-tab editing (middle-click to close), inline rename, single/folder/replace import, and multi-file drag-and-drop import from Explorer. Files named like existing entries open a replace-or-skip list with a tick and the size change per file.
 - **Fast zero-copy I/O** — memory-mapped archive reads, Rayon parallel zero-copy export with live progress and cancellation, and two-pass sequential save/rebuild.
 - **Entry-list manifests** — export UTF-8 entry lists (`Ctrl+L`) and compare archives asynchronously (`Ctrl+P`) with duplicate and case-insensitive diagnostics ([docs/compare-feature.md](docs/compare-feature.md)).
 - **Explorer integration** — optional per-user `.img`/`.dir` registration and per-archive game-folder overrides.

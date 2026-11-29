@@ -1,3 +1,15 @@
+## IMG Editor Plus v4.19.0
+
+### Highlights
+
+- **Replace or skip same-named files on import:** importing (menu, `Ctrl+I`, or drag-and-drop) a file whose name already exists in the archive no longer adds a second entry with the same name. A dialog lists every clash with a tick per file — ticked files replace their entry, unticked ones are skipped — plus a *Replace all* tick and each file's current vs. new size. Files sharing a name within one drop count too, so no import leaves two entries with one name (#1).
+- **Import & replace (`Ctrl+Shift+I`):** the shortcut now really replaces same-named entries without asking (it used to open the plain import), and the command is in the Edit menu.
+
+### Fixes
+
+- Replacements take over the existing entry's row instead of moving to the end of the list, keeping its position, selection, and the compatibility badges of every other row. Folder import's *Replace duplicates* previously shifted those badges onto the wrong rows.
+- `Esc` now dismisses the folder import dialog like every other dialog.
+
 ## IMG Editor Plus v4.18.1
 
 ### Fixes & Improvements
