@@ -2145,6 +2145,19 @@ impl App {
         Task::none()
     }
 
+    /// An import may have overwritten rows in place, leaving the inspector
+    /// on stale bytes, or removed duplicate rows, so the selected index may
+    /// now name a different entry.
+    fn after_entries_replaced(&mut self, archive_index: usize, shifted: bool) -> Task<Message> {
+        if self.editor.selected_archive() != Some(archive_index) {
+            return Task::none();
+        }
+        if shifted {
+            self.editor.set_selected_entry(None);
+        }
+        self.refresh_inspection()
+    }
+
     fn display_row_to_entry(&self, display_row: usize) -> Option<usize> {
         self.editor
             .selected_archive()
@@ -5249,6 +5262,7 @@ impl App {
                         }
                         self.refresh_imported_verdicts(index);
                         self.toast = Some(format_folder_import_summary(&summary));
+                        return self.after_entries_replaced(index, outcome.entries_shifted);
                     }
                     Err(error) => {
                         self.toast = Some(t::toast_folder_import_failed(error.to_string()));

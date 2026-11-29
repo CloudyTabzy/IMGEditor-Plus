@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::{ArchiveInfo, EntryInfo};
 use crate::i18n::t;
-use crate::parser::{ImgVersion, ImportEntryResult, PreparedImportBatch, import_entry_with_result};
+use crate::parser::{
+    ImgVersion, ImportEntryResult, PreparedImportBatch, import_entry_with_result,
+    place_imported_entry,
+};
 use crate::sort::SortChain;
 
 #[derive(Debug, Default)]
@@ -341,20 +344,16 @@ impl Editor {
 
     pub fn append_import_to(archive: &mut ArchiveInfo, paths: &[PathBuf], replace: bool) {
         let mut count = 0;
+        let mut shifted = false;
         for path in paths {
-            if matches!(
-                import_entry_with_result(archive, path, replace),
-                Ok(ImportEntryResult::Imported)
-            ) {
+            if let Ok(ImportEntryResult::Imported(placement)) =
+                import_entry_with_result(archive, path, replace)
+            {
                 count += 1;
+                shifted |= placement.shifts_indices();
             }
         }
-        if count > 0 {
-            archive.dirty = true;
-            archive.invalidate_entry_caches_keeping_report();
-        }
-        archive.add_log(t::log_imported_entries(count));
-        archive.update_search = true;
+        Self::finish_import(archive, count, shifted);
     }
 
     pub fn apply_prepared_import(
@@ -366,22 +365,28 @@ impl Editor {
             archive.add_log(line);
         }
         let count = batch.entries.len();
+        let mut shifted = false;
         for entry in batch.entries {
-            if replace {
-                let file_name = entry.file_name.as_str();
-                archive
-                    .entries
-                    .retain(|existing| !existing.file_name.eq_ignore_ascii_case(file_name));
-            }
-            archive.entries.push(entry);
+            shifted |= place_imported_entry(archive, entry, replace).shifts_indices();
+        }
+        Self::finish_import(archive, count, shifted);
+        count
+    }
+
+    /// Removing a duplicate row moves later rows, so the index-keyed
+    /// compatibility report is dropped then; in-place replacements and
+    /// appends keep it.
+    fn finish_import(archive: &mut ArchiveInfo, count: usize, shifted: bool) {
+        if shifted {
+            archive.invalidate_entry_caches();
+        } else if count > 0 {
+            archive.invalidate_entry_caches_keeping_report();
         }
         if count > 0 {
             archive.dirty = true;
-            archive.invalidate_entry_caches_keeping_report();
         }
         archive.add_log(t::log_imported_entries(count));
         archive.update_search = true;
-        count
     }
 
     pub fn has_active_progress(&self) -> bool {

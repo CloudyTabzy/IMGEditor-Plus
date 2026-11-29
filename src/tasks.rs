@@ -130,6 +130,8 @@ pub struct FolderImportOutcome {
     pub summary: FolderImportSummary,
     pub target_archive_name: String,
     pub target_archive_path: Option<PathBuf>,
+    /// A replacement removed a duplicate row, so entry indices moved.
+    pub entries_shifted: bool,
 }
 
 pub fn scan_import_folder(
@@ -289,6 +291,7 @@ impl FolderImportTask {
             cancelled: false,
             details: plan.scan_skipped.clone(),
         };
+        let mut entries_shifted = false;
         let mut seen_names: HashSet<CompactString> =
             HashSet::with_capacity(archive.entries.len() + plan.files.len());
         seen_names.extend(
@@ -322,7 +325,10 @@ impl FolderImportTask {
             } else {
                 let replace = duplicate && duplicate_policy == FolderDuplicatePolicy::Replace;
                 match import_entry_with_result(&mut archive, path, replace) {
-                    Ok(ImportEntryResult::Imported) => summary.imported += 1,
+                    Ok(ImportEntryResult::Imported(placement)) => {
+                        summary.imported += 1;
+                        entries_shifted |= placement.shifts_indices();
+                    }
                     Ok(ImportEntryResult::Skipped { reason }) => {
                         summary.skipped += 1;
                         push_import_detail(&mut summary, format!("{display_name}: {reason}"));
@@ -337,9 +343,13 @@ impl FolderImportTask {
             progress.set_percentage((index + 1) as f32 / plan.files.len().max(1) as f32);
         }
 
+        if entries_shifted {
+            archive.invalidate_entry_caches();
+        } else if summary.imported > 0 {
+            archive.invalidate_entry_caches_keeping_report();
+        }
         if summary.imported > 0 {
             archive.dirty = true;
-            archive.invalidate_entry_caches_keeping_report();
         }
         archive.add_log(t::log_folder_import(
             summary.imported,
@@ -357,6 +367,7 @@ impl FolderImportTask {
             summary,
             target_archive_name: plan.target_archive_name,
             target_archive_path: plan.target_archive_path,
+            entries_shifted,
         })
     }
 }
@@ -1011,6 +1022,90 @@ mod tests {
         assert_eq!(
             replaced.source_path.as_deref(),
             Some(dir.path().join("existing.dff").as_path())
+        );
+    }
+
+    fn named_verdict(entry_index: usize, file_name: &str) -> crate::compat::scan::EntryVerdict {
+        crate::compat::scan::EntryVerdict {
+            entry_index,
+            file_name: file_name.to_string(),
+            textures: 1,
+            worst: crate::compat::games::Verdict::Unsupported,
+            counts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn folder_import_replace_keeps_rows_in_place_with_their_verdicts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first.txd"), b"replacement").unwrap();
+
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::One);
+        for name in ["first.txd", "second.txd", "third.txd"] {
+            archive.entries.push(EntryInfo::new(name));
+        }
+        archive.compat_report = Some(crate::compat::scan::ScanReport {
+            entry_verdicts: vec![
+                named_verdict(1, "second.txd"),
+                named_verdict(2, "third.txd"),
+            ],
+            ..Default::default()
+        });
+        let plan = scan_import_folder(dir.path(), &archive).unwrap();
+        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Replace)
+            .run_blocking()
+            .unwrap();
+
+        assert!(!outcome.entries_shifted);
+        let names: Vec<_> = outcome
+            .archive
+            .entries
+            .iter()
+            .map(|e| e.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["first.txd", "second.txd", "third.txd"]);
+        assert!(outcome.archive.entries[0].imported);
+        let report = outcome
+            .archive
+            .compat_report
+            .as_ref()
+            .expect("an in-place replacement keeps the report");
+        assert_eq!(report.entry_verdicts.len(), 2);
+        for verdict in &report.entry_verdicts {
+            assert_eq!(
+                outcome.archive.entries[verdict.entry_index].file_name, verdict.file_name,
+                "a verdict moved onto another row"
+            );
+        }
+    }
+
+    #[test]
+    fn folder_import_replace_drops_duplicate_rows_and_the_shifted_report() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("skin.dff"), b"replacement").unwrap();
+
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::One);
+        for name in ["skin.dff", "other.txd", "skin.dff"] {
+            archive.entries.push(EntryInfo::new(name));
+        }
+        archive.compat_report = Some(crate::compat::scan::ScanReport::default());
+        let plan = scan_import_folder(dir.path(), &archive).unwrap();
+        let outcome = FolderImportTask::new(archive, plan, FolderDuplicatePolicy::Replace)
+            .run_blocking()
+            .unwrap();
+
+        assert!(outcome.entries_shifted);
+        let names: Vec<_> = outcome
+            .archive
+            .entries
+            .iter()
+            .map(|e| e.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["skin.dff", "other.txd"]);
+        assert!(outcome.archive.entries[0].imported);
+        assert!(
+            outcome.archive.compat_report.is_none(),
+            "removing a row shifts indices, so the report must go"
         );
     }
 

@@ -46,8 +46,26 @@ pub enum ImgVersion {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportEntryResult {
-    Imported,
+    Imported(ImportPlacement),
     Skipped { reason: String },
+}
+
+/// Where an imported entry landed in the archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportPlacement {
+    Added,
+    /// Took over the row of the same-named entry. `removed` counts further
+    /// rows with that name that were dropped; any removal shifts the
+    /// indices of the rows after them.
+    Replaced {
+        removed: usize,
+    },
+}
+
+impl ImportPlacement {
+    pub fn shifts_indices(self) -> bool {
+        matches!(self, Self::Replaced { removed } if removed > 0)
+    }
 }
 
 /// Return the data-file path used by a paired IMG v1 archive.
@@ -702,16 +720,56 @@ pub fn import_entry_with_result(
             }
             Ok(ImportEntryResult::Skipped { reason })
         }
-        PreparedImportEntry::Ready(entry) => {
-            if replace {
-                let file_name = entry.file_name.as_str();
-                archive
-                    .entries
-                    .retain(|existing| !existing.file_name.eq_ignore_ascii_case(file_name));
-            }
-            archive.entries.push(entry);
-            Ok(ImportEntryResult::Imported)
-        }
+        PreparedImportEntry::Ready(entry) => Ok(ImportEntryResult::Imported(place_imported_entry(
+            archive, entry, replace,
+        ))),
+    }
+}
+
+/// Append `entry`, or with `replace` put it in the row of the entry with the
+/// same name (case-insensitive, as the games look names up).
+///
+/// Replacing in place keeps that row's index and selection, so the
+/// index-keyed compatibility verdicts of every other row stay valid; only
+/// the replaced row's verdict, which described the old bytes, is dropped.
+/// Further rows with the same name are removed, since the games could only
+/// ever use one of them.
+pub fn place_imported_entry(
+    archive: &mut ArchiveInfo,
+    mut entry: EntryInfo,
+    replace: bool,
+) -> ImportPlacement {
+    let existing = if replace {
+        archive
+            .entries
+            .iter()
+            .position(|existing| existing.file_name_lower == entry.file_name_lower)
+    } else {
+        None
+    };
+    let Some(index) = existing else {
+        archive.entries.push(entry);
+        return ImportPlacement::Added;
+    };
+
+    let name = entry.file_name_lower.clone();
+    entry.selected = archive.entries[index].selected;
+    archive.entries[index] = entry;
+    if let Some(report) = archive.compat_report.as_mut() {
+        report
+            .entry_verdicts
+            .retain(|verdict| verdict.entry_index != index);
+    }
+
+    let before = archive.entries.len();
+    let mut position = 0;
+    archive.entries.retain(|existing| {
+        let keep = position <= index || existing.file_name_lower != name;
+        position += 1;
+        keep
+    });
+    ImportPlacement::Replaced {
+        removed: before - archive.entries.len(),
     }
 }
 
@@ -881,6 +939,82 @@ mod tests {
             );
         }
         assert!(archive.entries.is_empty());
+    }
+
+    fn verdict_for(entry_index: usize) -> crate::compat::scan::EntryVerdict {
+        crate::compat::scan::EntryVerdict {
+            entry_index,
+            file_name: String::new(),
+            textures: 1,
+            worst: crate::compat::games::Verdict::Native,
+            counts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn replacing_an_import_keeps_the_row_and_the_other_verdicts() {
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::Two);
+        for name in ["a.dff", "Skin.dff", "b.txd"] {
+            archive.entries.push(EntryInfo::new(name));
+        }
+        archive.entries[1].selected = true;
+        archive.compat_report = Some(crate::compat::scan::ScanReport {
+            entry_verdicts: vec![verdict_for(1), verdict_for(2)],
+            ..Default::default()
+        });
+
+        let mut replacement = EntryInfo::new("SKIN.DFF");
+        replacement.imported = true;
+        let placement = place_imported_entry(&mut archive, replacement, true);
+
+        assert_eq!(placement, ImportPlacement::Replaced { removed: 0 });
+        assert!(!placement.shifts_indices());
+        let names: Vec<_> = archive
+            .entries
+            .iter()
+            .map(|e| e.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["a.dff", "SKIN.DFF", "b.txd"]);
+        assert!(archive.entries[1].imported && archive.entries[1].selected);
+        let verdicts: Vec<_> = archive
+            .compat_report
+            .as_ref()
+            .unwrap()
+            .entry_verdicts
+            .iter()
+            .map(|verdict| verdict.entry_index)
+            .collect();
+        assert_eq!(verdicts, [2], "only the replaced row's stale verdict goes");
+    }
+
+    #[test]
+    fn replacing_drops_later_rows_with_the_same_name() {
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::Two);
+        for name in ["skin.dff", "a.dff", "skin.dff", "b.txd"] {
+            archive.entries.push(EntryInfo::new(name));
+        }
+
+        let placement = place_imported_entry(&mut archive, EntryInfo::new("skin.dff"), true);
+
+        assert_eq!(placement, ImportPlacement::Replaced { removed: 1 });
+        assert!(placement.shifts_indices());
+        let names: Vec<_> = archive
+            .entries
+            .iter()
+            .map(|e| e.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["skin.dff", "a.dff", "b.txd"]);
+    }
+
+    #[test]
+    fn adding_without_replace_appends_even_on_a_name_clash() {
+        let mut archive = ArchiveInfo::new("test", true, ImgVersion::Two);
+        archive.entries.push(EntryInfo::new("skin.dff"));
+
+        let placement = place_imported_entry(&mut archive, EntryInfo::new("skin.dff"), false);
+
+        assert_eq!(placement, ImportPlacement::Added);
+        assert_eq!(archive.entries.len(), 2);
     }
 
     #[test]
