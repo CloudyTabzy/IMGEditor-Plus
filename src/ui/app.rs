@@ -470,6 +470,10 @@ pub enum Message {
 
     ImportFiles,
     ImportFilesResult(Vec<PathBuf>),
+    /// Edit ▸ Import & replace: same-named entries are replaced without
+    /// asking, as the original editor's Import & replace did.
+    ImportReplaceFiles,
+    ImportReplaceFilesResult(Vec<PathBuf>),
     /// Pre-flight check finished for a candidate import.
     ImportPreflightCompleted {
         target: ImportTarget,
@@ -3919,7 +3923,7 @@ impl App {
             Shortcut::SaveAs => Task::done(Message::SaveArchiveAs),
             Shortcut::Close => Task::done(Message::CloseSelectedArchive),
             Shortcut::Import => Task::done(Message::ImportFiles),
-            Shortcut::ImportReplace => Task::done(Message::ImportFiles),
+            Shortcut::ImportReplace => Task::done(Message::ImportReplaceFiles),
             Shortcut::ExportAll => Task::done(Message::ExportAll),
             Shortcut::ExportSelected => Task::done(Message::ExportSelected),
             Shortcut::ExportEntryList => Task::done(Message::ExportEntryList),
@@ -5165,6 +5169,23 @@ impl App {
                     return Task::none();
                 };
                 self.begin_import(index, paths, None, None)
+            }
+            Message::ImportReplaceFiles => {
+                self.toast = None;
+                self.launch_native_dialog(
+                    dialogs::import_files(),
+                    Message::ImportReplaceFilesResult,
+                )
+            }
+            Message::ImportReplaceFilesResult(paths) => {
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let Some(index) = self.editor.selected_archive() else {
+                    self.toast = Some(t::toast_open_archive_to_import());
+                    return Task::none();
+                };
+                self.begin_import(index, paths, None, Some(DuplicatePolicy::Replace))
             }
             Message::ImportPreflightCompleted {
                 target,
@@ -9150,6 +9171,10 @@ impl App {
                 t::menu_edit_import(menu_shortcut(Shortcut::Import)),
                 Message::ImportFiles,
             ),
+            (
+                t::menu_edit_import_replace(menu_shortcut(Shortcut::ImportReplace)),
+                Message::ImportReplaceFiles,
+            ),
             (t::menu_edit_import_folder(), Message::ImportFolder),
             (
                 t::menu_edit_export_all(menu_shortcut(Shortcut::ExportAll)),
@@ -9625,7 +9650,7 @@ fn menu_icon(message: &Message) -> Element<'static, Message> {
         Message::PackArchive => icons::pack(),
         Message::CloseSelectedArchive => icons::close(),
         Message::OpenSortManager => icons::sort(),
-        Message::ImportFiles => icons::import(),
+        Message::ImportFiles | Message::ImportReplaceFiles => icons::import(),
         Message::ImportFolder | Message::PickGameFolder => icons::open_archive(),
         Message::ResetGameFolder => icons::refresh(),
         Message::ExportAll | Message::ExportSelected | Message::ExportEntryList => icons::export(),
@@ -13789,6 +13814,34 @@ mod tests {
             app.editor.archives()[0].entries[2].source_path.as_deref(),
             Some(newer.join("SKIN.dff").as_path()),
             "the later file wins"
+        );
+    }
+
+    #[test]
+    fn import_and_replace_overwrites_same_named_entries_without_asking() {
+        let mut app = test_app_with_entries();
+        let messages = drain_task(app.handle_shortcut(Shortcut::ImportReplace));
+        assert!(
+            matches!(messages.as_slice(), [Message::ImportReplaceFiles]),
+            "Ctrl+Shift+I must start Import & replace, got {messages:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_import_files(dir.path(), &["first.dff", "new.txd"]);
+        run_message_waves(&mut app, vec![Message::ImportReplaceFilesResult(paths)]);
+
+        assert!(
+            app.pending_duplicates.is_empty(),
+            "no dialog for an explicit replace"
+        );
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd", "new.txd"]);
+        assert!(app.editor.archives()[0].entries[0].imported);
+        assert!(
+            app.toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("1 existing entry was replaced.")),
+            "unexpected toast: {:?}",
+            app.toast
         );
     }
 

@@ -33,6 +33,7 @@ menu-recent-empty = Keine zuletzt verwendeten Dateien
 ## Edit menu
 
 menu-edit-import = Importieren ({ $shortcut })
+menu-edit-import-replace = Importieren & ersetzen ({ $shortcut })
 menu-edit-import-folder = Ordner importieren
 menu-edit-export-all = Alle exportieren ({ $shortcut })
 menu-edit-export-selected = Auswahl exportieren ({ $shortcut })

@@ -34,6 +34,7 @@ menu-recent-empty = Нет недавних файлов
 ## Edit menu
 
 menu-edit-import = Импорт ({ $shortcut })
+menu-edit-import-replace = Импорт с заменой ({ $shortcut })
 menu-edit-import-folder = Импорт папки
 menu-edit-export-all = Экспортировать всё ({ $shortcut })
 menu-edit-export-selected = Экспортировать выбранное ({ $shortcut })

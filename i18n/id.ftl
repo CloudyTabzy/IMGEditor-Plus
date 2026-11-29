@@ -33,6 +33,7 @@ menu-recent-empty = Tidak ada berkas terbaru
 ## Edit menu
 
 menu-edit-import = Impor ({ $shortcut })
+menu-edit-import-replace = Impor & ganti ({ $shortcut })
 menu-edit-import-folder = Impor folder
 menu-edit-export-all = Ekspor semua ({ $shortcut })
 menu-edit-export-selected = Ekspor pilihan ({ $shortcut })
