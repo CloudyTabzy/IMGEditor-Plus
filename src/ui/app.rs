@@ -1081,6 +1081,23 @@ pub enum Pane {
     Info,
 }
 
+/// Whether two paths name the same archive (`.dir`/`.img` pairs count as one;
+/// Windows paths compare without case).
+fn same_archive_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let a = crate::parser::canonical_img_path(a);
+    let b = crate::parser::canonical_img_path(b);
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// A free name for an entry moved into an archive that already uses its
 /// name: `name.bak`, then `name~2.bak`, `name~3.bak`…, with `name` shortened
 /// so the result always fits the archive's name field.
@@ -3844,23 +3861,12 @@ impl App {
     /// save/pack so the worker's clone is the sole `Arc<Mmap>` and unmaps the
     /// OS handle before `std::fs::rename`.
     fn release_mmaps_for_path(&mut self, target_path: &std::path::Path) {
-        let canonical_target = crate::parser::canonical_img_path(target_path);
         for archive in self.editor.archives_mut() {
-            let matches_target = archive.path.as_deref().is_some_and(|p| {
-                let canonical = crate::parser::canonical_img_path(p);
-                #[cfg(windows)]
-                {
-                    canonical
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&canonical_target.as_os_str().to_string_lossy())
-                }
-                #[cfg(not(windows))]
-                {
-                    canonical == canonical_target
-                }
-            });
-            if matches_target {
+            if archive
+                .path
+                .as_deref()
+                .is_some_and(|path| same_archive_file(path, target_path))
+            {
                 archive.source_mmap = None;
             }
         }
@@ -4230,6 +4236,25 @@ impl App {
                 };
                 if archive.progress.in_use() {
                     self.toast = Some(t::toast_operation_running());
+                    return Task::none();
+                }
+                // Overwriting a file another tab shows would leave that tab
+                // reading the new file at its old entry offsets.
+                if let Some(other) =
+                    self.editor
+                        .archives()
+                        .iter()
+                        .enumerate()
+                        .find_map(|(other, open)| {
+                            (other != index
+                                && open
+                                    .path
+                                    .as_deref()
+                                    .is_some_and(|path| same_archive_file(path, &choice.path)))
+                            .then(|| open.file_name.clone())
+                        })
+                {
+                    self.toast = Some(t::toast_save_as_open_elsewhere(other));
                     return Task::none();
                 }
                 // "Save as" writes a copy and keeps the source archive,
@@ -12425,6 +12450,31 @@ mod tests {
         assert!(
             data("skin.dff").iter().all(|&byte| byte == b'B'),
             "moved entries must keep their own bytes, not read the target file at their old offset"
+        );
+    }
+
+    #[test]
+    fn save_as_refuses_a_file_open_in_another_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["first", "second"]);
+        app.editor.select_archive(0);
+        let before = std::fs::read(dir.path().join("second.img")).unwrap();
+
+        let task = app.update(Message::SaveArchiveAsResult(Some(
+            crate::ui::dialogs::SaveArchiveChoice {
+                path: dir.path().join("SECOND.img"),
+                version: ImgVersion::Two,
+            },
+        )));
+
+        assert!(drain_task(task).is_empty(), "no save may start");
+        assert_eq!(
+            app.toast.as_deref(),
+            Some("'second' is open in another tab. Close it before saving over that file.")
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("second.img")).unwrap(),
+            before
         );
     }
 

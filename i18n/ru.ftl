@@ -369,6 +369,7 @@ toast-validated-archive-closed = Проверяемый архив был зак
 toast-entry-unavailable = Выбранная запись больше недоступна.
 toast-task-running = Другая задача ещё выполняется.
 toast-operation-running = Операция с архивом уже выполняется.
+toast-save-as-open-elsewhere = «{ $archive }» открыт в другой вкладке. Закройте её, прежде чем сохранять поверх этого файла.
 toast-open-archive-to-validate = Сначала откройте архив, чтобы проверить его.
 toast-open-archive-to-import = Сначала откройте архив, в который нужно импортировать.
 toast-open-archive-to-import-folder = Сначала откройте архив, чтобы импортировать папку.

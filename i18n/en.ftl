@@ -453,6 +453,7 @@ toast-validated-archive-closed = The validated archive was closed.
 toast-entry-unavailable = The selected entry is no longer available.
 toast-task-running = Another task is still running.
 toast-operation-running = An archive operation is already running.
+toast-save-as-open-elsewhere = '{ $archive }' is open in another tab. Close it before saving over that file.
 toast-open-archive-to-validate = Open an archive first to validate it.
 toast-open-archive-to-import = Open an archive first to import into it.
 toast-open-archive-to-import-folder = Open an archive first to import a folder.

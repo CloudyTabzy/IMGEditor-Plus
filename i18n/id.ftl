@@ -350,6 +350,7 @@ toast-validated-archive-closed = Arsip yang divalidasi telah ditutup.
 toast-entry-unavailable = Entri yang dipilih tidak lagi tersedia.
 toast-task-running = Tugas lain masih berjalan.
 toast-operation-running = Operasi arsip sudah berjalan.
+toast-save-as-open-elsewhere = “{ $archive }” terbuka di tab lain. Tutup tab itu sebelum menyimpan menimpa berkas tersebut.
 toast-open-archive-to-validate = Buka arsip terlebih dahulu untuk memvalidasinya.
 toast-open-archive-to-import = Buka arsip terlebih dahulu untuk mengimpor ke dalamnya.
 toast-open-archive-to-import-folder = Buka arsip terlebih dahulu untuk mengimpor folder.
