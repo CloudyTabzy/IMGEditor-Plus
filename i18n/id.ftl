@@ -345,7 +345,6 @@ file-dialog-export-folder = Pilih folder ekspor
 toast-no-archive-selected = Tidak ada arsip yang dipilih.
 toast-archive-closed = Arsip tidak lagi terbuka.
 toast-target-archive-closed = Arsip target tidak lagi terbuka.
-toast-target-archive-deselected = Arsip target tidak lagi dipilih.
 toast-validated-archive-closed = Arsip yang divalidasi telah ditutup.
 toast-entry-unavailable = Entri yang dipilih tidak lagi tersedia.
 toast-task-running = Tugas lain masih berjalan.

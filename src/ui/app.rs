@@ -7614,12 +7614,22 @@ impl App {
                             }
                         }
                     }
-                    Err(err) if err.contains("cancelled") => {
-                        self.toast = Some(t::toast_validation_cancelled());
-                    }
                     Err(err) => {
-                        self.toast_extended_duration = true;
-                        self.toast = Some(t::toast_validation_failed(err.to_string()));
+                        // A save waiting on this check cannot go ahead; drop
+                        // it rather than leave an invisible dialog blocking
+                        // shortcuts (and a later validation resuming it).
+                        if self.pending_save.as_ref().is_some_and(|pending| {
+                            pending.target == archive_target && pending.issue.is_none()
+                        }) {
+                            self.pending_save = None;
+                            self.close_after_save = None;
+                        }
+                        if err.contains("cancelled") {
+                            self.toast = Some(t::toast_validation_cancelled());
+                        } else {
+                            self.toast_extended_duration = true;
+                            self.toast = Some(t::toast_validation_failed(err.to_string()));
+                        }
                     }
                 }
                 Task::none()
@@ -12666,6 +12676,58 @@ mod tests {
     }
 
     #[test]
+    fn a_new_archive_with_a_target_game_can_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.editor.new_archive();
+        app.editor.archives_mut()[0].target_game = Some("sa");
+        let loose = write_import_files(dir.path(), &["skin.dff"]);
+        run_message_waves(&mut app, vec![Message::ImportFilesResult(loose)]);
+
+        run_message_waves(
+            &mut app,
+            vec![Message::SaveArchiveAsResult(Some(
+                crate::ui::dialogs::SaveArchiveChoice {
+                    path: dir.path().join("fresh.img"),
+                    version: ImgVersion::One,
+                },
+            ))],
+        );
+
+        assert!(app.pending_save.is_none(), "{:?}", app.toast);
+        assert_eq!(app.editor.archives()[0].file_name, "fresh");
+        assert!(!app.editor.archives()[0].dirty);
+        let saved = ArchiveInfo::open(dir.path().join("fresh.img")).unwrap();
+        assert_eq!(saved.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_pre_save_check_drops_the_waiting_save() {
+        let mut app = test_app_with_entries();
+        let target = first_target(&app);
+        app.close_after_save = Some(target.clone());
+        app.pending_save = Some(PendingSave {
+            target: target.clone(),
+            path: std::path::PathBuf::from("x.img"),
+            version: ImgVersion::One,
+            remove_existing: false,
+            issue: None,
+            fix: false,
+        });
+        assert!(app.modal_open());
+
+        let _ = app.update(Message::CompatibilityValidated {
+            target,
+            generation: app.editor.archives()[0].generation(),
+            result: Err("scan cancelled".to_string()),
+        });
+
+        assert!(app.pending_save.is_none());
+        assert!(app.close_after_save.is_none());
+        assert!(!app.modal_open(), "shortcuts must work again");
+    }
+
+    #[test]
     fn a_waiting_save_keeps_its_archive_when_another_tab_closes() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with_archives(dir.path(), &["first", "second"]);
@@ -13066,10 +13128,10 @@ mod tests {
         assert!(!app.validator_popup_open);
 
         // Running closes the picker (the worker drives the progress bar).
-        // The synthetic test archive has no source path, so the scan
-        // errors out - but the popup must still close and the progress
-        // slot must be released (regression: start() before the path
-        // check left it stuck in use).
+        // The synthetic test archive has no source path; the scan still
+        // reports back, the popup must close and the progress slot must be
+        // released (regression: start() before the path check left it
+        // stuck in use).
         let _ = app.update(Message::OpenValidatorPopup);
         assert!(app.validator_popup_open);
         let messages = drain_task(app.update(Message::ValidateArchiveFor("sa")));

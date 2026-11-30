@@ -120,15 +120,16 @@ pub fn validate_open_archive(
     options: &ScanOptions,
 ) -> anyhow::Result<ScanReport> {
     let progress = archive.progress.clone();
-    let Some(source) = archive.path.clone() else {
-        if progress.in_use() {
-            progress.finish();
-        }
-        anyhow::bail!("archive has no source path");
-    };
     progress.ensure_started();
+    // A never-saved archive has no path yet, but its entries are all
+    // imported or generated and readable, so it can still be checked.
+    let archive_path = archive
+        .path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| archive.file_name.clone());
     let mut report = ScanReport {
-        archive_path: source.display().to_string(),
+        archive_path,
         archive_kind: version_text(archive.version).to_string(),
         entry_count: archive.entries.len(),
         target: options.target,

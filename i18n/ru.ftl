@@ -364,7 +364,6 @@ file-dialog-export-folder = Выберите папку для экспорта
 toast-no-archive-selected = Архив не выбран.
 toast-archive-closed = Архив уже закрыт.
 toast-target-archive-closed = Целевой архив уже закрыт.
-toast-target-archive-deselected = Целевой архив больше не выбран.
 toast-validated-archive-closed = Проверяемый архив был закрыт.
 toast-entry-unavailable = Выбранная запись больше недоступна.
 toast-task-running = Другая задача ещё выполняется.

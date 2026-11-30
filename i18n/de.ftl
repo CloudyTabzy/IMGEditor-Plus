@@ -446,7 +446,6 @@ file-dialog-export-folder = Exportordner auswählen
 toast-no-archive-selected = Kein Archiv ausgewählt.
 toast-archive-closed = Das Archiv ist nicht mehr geöffnet.
 toast-target-archive-closed = Das Zielarchiv ist nicht mehr geöffnet.
-toast-target-archive-deselected = Das Zielarchiv ist nicht mehr ausgewählt.
 toast-validated-archive-closed = Das validierte Archiv wurde geschlossen.
 toast-entry-unavailable = Der ausgewählte Eintrag ist nicht mehr verfügbar.
 toast-task-running = Eine andere Aufgabe läuft noch.
