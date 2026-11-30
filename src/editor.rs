@@ -324,17 +324,13 @@ impl Editor {
         let selected = self.selected_entry;
         let literal = self.file_type_literal;
         if let Some(archive) = self.selected_archive_mut() {
+            let version = archive.version;
             if let Some(index) = selected
                 && let Some(entry) = archive.entries.get_mut(index)
             {
-                let mut updated = EntryInfo::new_for_version(new_name, archive.version);
-                updated.offset = entry.offset;
-                updated.sector = entry.sector;
-                updated.v2_size = entry.v2_size;
-                updated.source_path = entry.source_path.clone();
-                updated.imported = entry.imported;
-                updated.selected = entry.selected;
-                *entry = updated;
+                // Only the name changes: patched bytes (replaced or generated
+                // textures) and the data location must survive a rename.
+                entry.rename_for_version(new_name, version);
                 archive.invalidate_entry_caches_keeping_report();
                 archive.dirty = true;
                 archive.update_selected_list("", literal);
@@ -628,6 +624,31 @@ mod tests {
             .iter()
             .map(|e| e.file_name.as_str())
             .collect()
+    }
+
+    #[test]
+    fn renaming_keeps_patched_bytes_and_the_data_source() {
+        let mut editor = Editor::new();
+        editor.new_archive();
+        let mut generated = EntryInfo::new("MyTex.txd");
+        generated.imported = true;
+        generated.override_bytes = Some(std::sync::Arc::new(b"GENERATED".to_vec()));
+        generated.sector = 1;
+        editor.archives[0].entries.push(generated);
+        editor.selected_entry = Some(0);
+
+        editor.rename_selected("Renamed.txd");
+
+        let entry = &editor.archives[0].entries[0];
+        assert_eq!(entry.file_name, "Renamed.txd");
+        assert_eq!(entry.file_name_lower, "renamed.txd");
+        assert_eq!(
+            entry.override_bytes.as_deref().map(Vec::as_slice),
+            Some(b"GENERATED".as_slice()),
+            "a rename must not throw away the entry's bytes"
+        );
+        assert!(entry.imported);
+        assert_eq!(entry.sector, 1);
     }
 
     #[test]

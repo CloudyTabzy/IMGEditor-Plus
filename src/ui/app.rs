@@ -6119,6 +6119,23 @@ impl App {
                     self.toast = Some(t::toast_rename_rejected(problem));
                     return Task::none();
                 }
+                // The games look entries up by name, so a second entry with
+                // the same name could never be used.
+                let selected_entry = self.editor.selected_entry();
+                let lower = crate::collections::compact_to_lowercase(&new_name);
+                let taken = self
+                    .editor
+                    .selected_archive()
+                    .and_then(|index| self.editor.archives().get(index))
+                    .is_some_and(|archive| {
+                        archive.entries.iter().enumerate().any(|(index, entry)| {
+                            Some(index) != selected_entry && entry.file_name_lower == lower
+                        })
+                    });
+                if taken {
+                    self.toast = Some(t::toast_rename_rejected(t::import_skip_duplicate()));
+                    return Task::none();
+                }
                 self.editor.rename_selected(&new_name);
                 self.rename_buffer.clear();
                 self.rename_focused = false;
@@ -12255,6 +12272,26 @@ mod tests {
             app.editor.archives()[0].dirty,
             "the import after the save is unsaved"
         );
+    }
+
+    #[test]
+    fn renaming_onto_another_entrys_name_is_refused() {
+        let mut app = test_app_with_entries();
+        app.editor.select_entry(0, false, false);
+
+        let _ = app.update(Message::StartRename);
+        let _ = app.update(Message::RenameInputChanged("SECOND.txd".to_string()));
+        let _ = app.update(Message::CommitRename);
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some("Cannot rename: an entry with this name already exists")
+        );
+
+        // Changing only the case of the entry's own name is fine.
+        let _ = app.update(Message::RenameInputChanged("FIRST.dff".to_string()));
+        let _ = app.update(Message::CommitRename);
+        assert_eq!(entry_names(&app), ["FIRST.dff", "second.txd"]);
     }
 
     #[test]
