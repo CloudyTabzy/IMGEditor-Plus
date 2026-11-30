@@ -1,4 +1,4 @@
-# 🎮 IMG Editor Plus v4.19.0
+# 🎮 IMG Editor Plus v4.19.1
 
 A **pure Rust** desktop editor for GTA and Bully IMG archives — built for **speed**, **safety**, and a modern workflow.
 

@@ -1,3 +1,15 @@
+## IMG Editor Plus v4.19.1
+
+### Fixes
+
+- Saving now clears the unsaved-changes marker, so closing a saved archive no longer asks to save it again (#1).
+- After a save, replaced entries are read from the archive, not from the files they were imported from, so moving or deleting those files no longer breaks previews or the next save.
+- Edits, imports and drops made while a save, pack or folder import is running now wait for it instead of being silently lost, and background results always reach their own tab, even after other tabs are closed.
+- Renaming keeps an entry's replaced data and refuses a name that is already taken.
+- Dragging entries to another tab moves their real data.
+- Save as refuses a file that is open in another tab.
+- A new archive with a target game no longer fails the pre-save check.
+
 ## IMG Editor Plus v4.19.0
 
 ### Highlights
