@@ -522,6 +522,7 @@ pub enum Message {
     CancelFolderImport,
     FolderImportCompleted {
         index: usize,
+        target: ArchiveTarget,
         result: Result<FolderImportOutcome, String>,
     },
     ExportAll,
@@ -778,6 +779,7 @@ pub enum Message {
     BulkConvertConfirmed,
     /// Background bulk conversion finished.
     BulkConvertApplied {
+        target: ArchiveTarget,
         archive_index: usize,
         archive_generation: u64,
         source_label: String,
@@ -1135,12 +1137,54 @@ fn backup_entry_name(
 /// pre-flight confirmations survive another tab closing (which shifts
 /// indices) and discard safely if the target archive itself was closed.
 /// Two targets are equal when they name the same archive; `index` is only
-/// the slot where it was last seen.
+/// the slot where it was last seen and `task` the task it was issued to.
 #[derive(Debug, Clone)]
 pub struct ArchiveTarget {
     pub index: usize,
     pub file_name: String,
     pub path: Option<PathBuf>,
+    /// The background task this target was issued to, if any; its result
+    /// releases that task's claim on the archive.
+    pub task: Option<u64>,
+}
+
+/// What a background task does to its archive, which decides what may run
+/// alongside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    /// Saves or swaps back a copy of the archive (save, pack, folder
+    /// import), so an edit made meanwhile would be lost: edits wait.
+    Rewrites,
+    /// Reads a snapshot (export, validation) or prepares patches that are
+    /// checked against the archive's generation (Fix & Save, conversions).
+    Reads,
+}
+
+/// A background task holding a claim on an archive until its result is
+/// handled on the UI thread. The worker releases `progress` before that
+/// result arrives, so `progress` alone would let an edit slip in between.
+#[derive(Debug, Clone)]
+pub struct ArchiveTask {
+    pub id: u64,
+    pub target: ArchiveTarget,
+    pub kind: TaskKind,
+}
+
+impl Message {
+    /// The archive target a background task's result was issued for.
+    fn finished_task(&self) -> Option<&ArchiveTarget> {
+        match self {
+            Message::SaveCompleted { target, .. }
+            | Message::PackCompleted { target, .. }
+            | Message::FolderImportCompleted { target, .. }
+            | Message::ExportCompleted { target, .. }
+            | Message::CompatibilityValidated { target, .. }
+            | Message::SaveFixesReady { target, .. }
+            | Message::ReplaceApplied { target, .. }
+            | Message::BulkConvertApplied { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 impl ArchiveTarget {
@@ -1149,6 +1193,7 @@ impl ArchiveTarget {
             index,
             file_name: archive.file_name.clone(),
             path: archive.path.clone(),
+            task: None,
         }
     }
 
@@ -1218,7 +1263,7 @@ impl PendingImport {
 /// and the save proceeds silently when nothing needs review.
 #[derive(Debug, Clone)]
 pub struct PendingSave {
-    pub index: usize,
+    pub target: ArchiveTarget,
     pub path: PathBuf,
     pub version: crate::parser::ImgVersion,
     pub remove_existing: bool,
@@ -1506,6 +1551,15 @@ pub struct App {
     pub pending_duplicates: VecDeque<PendingDuplicates>,
     /// Imports waiting for their archive's running task to end.
     pub deferred_imports: Vec<DeferredImport>,
+    /// Background tasks holding a claim on an archive.
+    pub tasks_in_flight: Vec<ArchiveTask>,
+    /// Tasks whose archive was closed while they ran; their results are
+    /// dropped so they can never land on a reopened copy.
+    orphaned_tasks: Vec<u64>,
+    next_task_id: u64,
+    /// Identities archives had before a Save as gave them a new name, so
+    /// work issued before the rename still finds them.
+    archive_renames: Vec<(ArchiveTarget, ArchiveTarget)>,
     /// Paths accumulated from one OS drag-and-drop burst before flushing
     /// them as a single batch.
     pending_drop_paths: Vec<PathBuf>,
@@ -1872,6 +1926,10 @@ impl App {
             pending_import: None,
             pending_duplicates: VecDeque::new(),
             deferred_imports: Vec::new(),
+            tasks_in_flight: Vec::new(),
+            orphaned_tasks: Vec::new(),
+            next_task_id: 0,
+            archive_renames: Vec::new(),
             pending_drop_paths: Vec::new(),
             drop_flush_scheduled: false,
             pending_save: None,
@@ -2100,13 +2158,28 @@ impl App {
 
     pub(crate) fn resolve_archive_target(&self, target: &ArchiveTarget) -> Option<usize> {
         let archives = self.editor.archives();
-        if archives
-            .get(target.index)
-            .is_some_and(|archive| target.matches(archive))
-        {
-            return Some(target.index);
+        let find = |target: &ArchiveTarget| {
+            if archives
+                .get(target.index)
+                .is_some_and(|archive| target.matches(archive))
+            {
+                return Some(target.index);
+            }
+            archives.iter().position(|archive| target.matches(archive))
+        };
+        let mut current = target;
+        // Follow Save as renames, oldest first; the chain is finite.
+        for _ in 0..=self.archive_renames.len() {
+            if let Some(index) = find(current) {
+                return Some(index);
+            }
+            current = &self
+                .archive_renames
+                .iter()
+                .find(|(old, _)| old == current)?
+                .1;
         }
-        archives.iter().position(|archive| target.matches(archive))
+        None
     }
 
     /// Start an import. When the archive has a validator target, run the
@@ -2182,11 +2255,7 @@ impl App {
     /// copy taken when they started, so an edit made meanwhile would be
     /// lost. Refuses (with a toast) while the archive at `index` is busy.
     fn refuse_if_busy(&mut self, index: usize) -> bool {
-        let busy = self
-            .editor
-            .archives()
-            .get(index)
-            .is_some_and(|archive| archive.progress.in_use());
+        let busy = self.archive_rewriting(index);
         if busy {
             self.toast = Some(t::toast_operation_running());
         }
@@ -2199,6 +2268,52 @@ impl App {
             .is_some_and(|index| self.refuse_if_busy(index))
     }
 
+    /// Claim the archive at `index` for a background task, or `None` while
+    /// another task holds it. The returned target goes into the task's
+    /// result message, whose handling releases the claim.
+    fn claim_archive_task(&mut self, index: usize, kind: TaskKind) -> Option<ArchiveTarget> {
+        let archive = self.editor.archives().get(index)?;
+        let mut target = ArchiveTarget::from_archive(index, archive);
+        if self
+            .tasks_in_flight
+            .iter()
+            .any(|task| task.target == target)
+            || !archive.progress.try_start()
+        {
+            return None;
+        }
+        let id = self.next_task_id;
+        self.next_task_id += 1;
+        target.task = Some(id);
+        self.tasks_in_flight.push(ArchiveTask {
+            id,
+            target: target.clone(),
+            kind,
+        });
+        Some(target)
+    }
+
+    /// Whether any background task holds the archive at `index`.
+    pub(crate) fn archive_task_running(&self, index: usize) -> bool {
+        self.editor.archives().get(index).is_some_and(|archive| {
+            archive.progress.in_use()
+                || self
+                    .tasks_in_flight
+                    .iter()
+                    .any(|task| task.target.matches(archive))
+        })
+    }
+
+    /// Whether a task that saves or swaps back a copy of the archive at
+    /// `index` is running, so edits to it must wait.
+    fn archive_rewriting(&self, index: usize) -> bool {
+        self.editor.archives().get(index).is_some_and(|archive| {
+            self.tasks_in_flight
+                .iter()
+                .any(|task| task.kind == TaskKind::Rewrites && task.target.matches(archive))
+        })
+    }
+
     /// Apply imports that waited for their archive's task to end.
     fn resume_deferred_imports(&mut self) -> Task<Message> {
         let waiting = std::mem::take(&mut self.deferred_imports);
@@ -2208,7 +2323,7 @@ impl App {
                 self.toast = Some(t::toast_target_archive_closed());
                 continue;
             };
-            if self.editor.archives()[index].progress.in_use() {
+            if self.archive_rewriting(index) {
                 self.deferred_imports.push(deferred);
                 continue;
             }
@@ -2232,6 +2347,23 @@ impl App {
     /// A save under a new name (Save as) changes the archive's identity;
     /// work still waiting on it follows it to the new name.
     fn retarget_pending(&mut self, old: &ArchiveTarget, new: &ArchiveTarget) {
+        self.archive_renames.push((old.clone(), new.clone()));
+        let follow = |plan: &mut FolderImportPlan| {
+            if plan.target_archive_name == old.file_name && plan.target_archive_path == old.path {
+                plan.target_archive_name = new.file_name.clone();
+                plan.target_archive_path = new.path.clone();
+            }
+        };
+        if let Some((_, plan)) = self.pending_folder_import.as_mut() {
+            follow(plan);
+        }
+        if let Some((plan, _)) = self
+            .pending_import
+            .as_mut()
+            .and_then(|pending| pending.folder.as_mut())
+        {
+            follow(plan);
+        }
         if let Some(pending) = self.pending_import.as_mut()
             && pending.target == *old
         {
@@ -2762,7 +2894,7 @@ impl App {
             self.toast = Some(t::toast_open_archive_to_validate());
             return Task::none();
         };
-        if self.editor.archives()[archive_index].progress.in_use() {
+        if self.archive_task_running(archive_index) {
             self.toast = Some(t::toast_task_running());
             return Task::none();
         }
@@ -3808,6 +3940,28 @@ impl App {
             .get(index)
             .map(|archive| (archive.file_name.clone(), archive.generation()));
         let in_flight = self.viewer_load.as_ref().map(|load| load.target);
+        if let Some(archive) = self.editor.archives().get(index) {
+            let (orphans, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tasks_in_flight)
+                .into_iter()
+                .partition(|task| task.target.matches(archive));
+            self.orphaned_tasks
+                .extend(orphans.into_iter().map(|task| task.id));
+            self.tasks_in_flight = running;
+            if self
+                .pending_save
+                .as_ref()
+                .is_some_and(|pending| pending.target.matches(archive))
+            {
+                self.pending_save = None;
+            }
+            if self
+                .close_after_save
+                .as_ref()
+                .is_some_and(|target| target.matches(archive))
+            {
+                self.close_after_save = None;
+            }
+        }
         self.editor.close_archive(index);
         if self
             .pending_import
@@ -3909,24 +4063,23 @@ impl App {
         }
 
         let Some(report) = archive.compat_report.as_ref() else {
-            // Claim progress synchronously on the UI thread so Iced activates
-            // the progress/animation tickers immediately and refuses concurrent
+            // Claim synchronously on the UI thread so Iced activates the
+            // progress/animation tickers immediately and refuses concurrent
             // operations on this archive.
-            if !archive.progress.try_start() {
+            let Some(target) = self.claim_archive_task(index, TaskKind::Reads) else {
                 self.toast = Some(t::toast_operation_running());
                 return Task::none();
-            }
+            };
             let progress_guard = archive.progress.clone();
             // No report yet: validate first, then resume the save.
             self.pending_save = Some(PendingSave {
-                index,
+                target: ArchiveTarget::from_archive(index, &archive),
                 path,
                 version,
                 remove_existing,
                 issue: None,
                 fix: false,
             });
-            let target = ArchiveTarget::from_archive(index, &archive);
             let generation = archive.generation();
             return Task::perform(
                 async move {
@@ -3955,7 +4108,7 @@ impl App {
         if issue.needs_review() {
             let fix = issue.has_fixable();
             self.pending_save = Some(PendingSave {
-                index,
+                target: ArchiveTarget::from_archive(index, &archive),
                 path,
                 version,
                 remove_existing,
@@ -3976,13 +4129,12 @@ impl App {
         version: ImgVersion,
         remove_existing: bool,
     ) -> Task<Message> {
-        if !archive.progress.try_start() {
+        let Some(target) = self.claim_archive_task(index, TaskKind::Rewrites) else {
             self.toast = Some(t::toast_operation_running());
             return Task::none();
-        }
+        };
         self.release_mmaps_for_path(&path);
         let progress_guard = archive.progress.clone();
-        let target = ArchiveTarget::from_archive(index, &archive);
         let task = SaveTask::new(archive, path, version).remove_existing(remove_existing);
         Task::perform(
             async move {
@@ -4019,10 +4171,10 @@ impl App {
         plan: FolderImportPlan,
         duplicate_policy: DuplicatePolicy,
     ) -> Task<Message> {
-        if !archive.progress.try_start() {
+        let Some(target) = self.claim_archive_task(index, TaskKind::Rewrites) else {
             self.toast = Some(t::toast_operation_running());
             return Task::none();
-        }
+        };
         let progress_guard = archive.progress.clone();
         let task = FolderImportTask::new(archive, plan, duplicate_policy);
         Task::perform(
@@ -4033,7 +4185,11 @@ impl App {
                     .map_err(|error| format!("folder import task panicked: {error}"))?
                     .map_err(|error| error.to_string())
             },
-            move |result| Message::FolderImportCompleted { index, result },
+            move |result| Message::FolderImportCompleted {
+                index,
+                target,
+                result,
+            },
         )
     }
 
@@ -4055,13 +4211,12 @@ impl App {
         path: PathBuf,
         version: ImgVersion,
     ) -> Task<Message> {
-        if !archive.progress.try_start() {
+        let Some(target) = self.claim_archive_task(index, TaskKind::Rewrites) else {
             self.toast = Some(t::toast_operation_running());
             return Task::none();
-        }
+        };
         self.release_mmaps_for_path(&path);
         let progress_guard = archive.progress.clone();
-        let target = ArchiveTarget::from_archive(index, &archive);
         let task = PackTask::new(archive, path, version);
         Task::perform(
             async move {
@@ -4108,16 +4263,20 @@ impl App {
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let ends_archive_task = matches!(
-            message,
-            Message::SaveCompleted { .. }
-                | Message::PackCompleted { .. }
-                | Message::FolderImportCompleted { .. }
-                | Message::ExportCompleted { .. }
-                | Message::CompatibilityValidated { .. }
-        );
+        let finished = message.finished_task().and_then(|target| target.task);
+        if let Some(id) = finished {
+            if let Some(at) = self.orphaned_tasks.iter().position(|&task| task == id) {
+                // The archive was closed while this task ran: the work on
+                // disk (if any) is done, and no open tab may take the result.
+                self.orphaned_tasks.remove(at);
+                self.restore_missing_mmaps();
+                self.toast = Some(t::toast_archive_closed());
+                return Task::none();
+            }
+            self.tasks_in_flight.retain(|task| task.id != id);
+        }
         let task = self.update_message(message);
-        if ends_archive_task && !self.deferred_imports.is_empty() {
+        if finished.is_some() && !self.deferred_imports.is_empty() {
             let resumed = self.resume_deferred_imports();
             return Task::batch([task, resumed]);
         }
@@ -4195,7 +4354,7 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
-                if archive.progress.in_use() {
+                if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
@@ -4210,11 +4369,11 @@ impl App {
             }
 
             Message::SaveArchiveAs => {
-                let Some((_index, archive)) = self.editor.clone_selected_archive() else {
+                let Some((index, archive)) = self.editor.clone_selected_archive() else {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
-                if archive.progress.in_use() {
+                if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
@@ -4234,7 +4393,7 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
-                if archive.progress.in_use() {
+                if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
@@ -4267,10 +4426,12 @@ impl App {
                 let Some(pending) = self.pending_save.take() else {
                     return Task::none();
                 };
-                let Some(archive) = self.editor.archives().get(pending.index).cloned() else {
+                let Some(index) = self.resolve_archive_target(&pending.target) else {
+                    self.close_after_save = None;
                     self.toast = Some(t::toast_archive_closed());
                     return Task::none();
                 };
+                let archive = self.editor.archives()[index].clone();
                 if pending.fix
                     && pending
                         .issue
@@ -4279,7 +4440,12 @@ impl App {
                 {
                     // Plan and patch on a background task so a big
                     // archive never freezes the dialog.
-                    let target = ArchiveTarget::from_archive(pending.index, &archive);
+                    let Some(target) = self.claim_archive_task(index, TaskKind::Reads) else {
+                        self.close_after_save = None;
+                        self.toast = Some(t::toast_operation_running());
+                        return Task::none();
+                    };
+                    let progress_guard = archive.progress.clone();
                     let generation = archive.generation();
                     let path = pending.path;
                     let version = pending.version;
@@ -4287,6 +4453,7 @@ impl App {
                     self.toast = None;
                     return Task::perform(
                         async move {
+                            let _guard = FinishProgressOnDrop(progress_guard);
                             tokio::task::spawn_blocking(move || {
                                 crate::compat::normalize::collect_fixes(&archive)
                             })
@@ -4304,7 +4471,7 @@ impl App {
                     );
                 }
                 self.run_save(
-                    pending.index,
+                    index,
                     archive,
                     pending.path,
                     pending.version,
@@ -4579,16 +4746,25 @@ impl App {
                 let texture_index = state.texture_index;
                 let entry = state.entry.clone();
                 let archive_path = state.archive_path.clone();
-                let Some(archive) = self.editor.archives().get(archive_index) else {
-                    self.toast = Some(t::toast_archive_closed());
+                let Some(target) = self.claim_archive_task(archive_index, TaskKind::Reads) else {
+                    if self.editor.archives().get(archive_index).is_none() {
+                        self.toast = Some(t::toast_archive_closed());
+                    } else {
+                        // Keep the dialog so it can be confirmed once the
+                        // running task ends.
+                        self.toast = Some(t::toast_operation_running());
+                        self.pending_replace = Some(state);
+                    }
                     return Task::none();
                 };
-                let target = ArchiveTarget::from_archive(archive_index, archive);
+                let archive = &self.editor.archives()[archive_index];
                 let generation = archive.generation();
                 let source_mmap = archive.source_mmap.clone();
+                let progress_guard = archive.progress.clone();
                 let plan = state.plan.clone();
                 Task::perform(
                     async move {
+                        let _guard = FinishProgressOnDrop(progress_guard);
                         tokio::task::spawn_blocking(move || -> Result<Arc<Vec<u8>>, String> {
                             let bytes = crate::parser::read_entry_bytes_with_source(
                                 &entry,
@@ -4626,9 +4802,6 @@ impl App {
                             self.toast = Some(t::toast_archive_closed());
                             return Task::none();
                         };
-                        if self.refuse_if_busy(archive_index) {
-                            return Task::none();
-                        }
                         let archive = &mut self.editor.archives_mut()[archive_index];
                         if archive.generation() != generation {
                             self.toast = Some(t::toast_archive_changed_discarded());
@@ -5070,14 +5243,22 @@ impl App {
                     self.toast = Some(t::toast_archive_changed_after_plan());
                     return Task::none();
                 }
+                let Some(target) = self.claim_archive_task(archive_index, TaskKind::Reads) else {
+                    self.toast = Some(t::toast_operation_running());
+                    self.pending_bulk = Some(state);
+                    return Task::none();
+                };
+                let archive = &self.editor.archives()[archive_index];
                 let archive_path = archive.path.clone();
                 let source_mmap = archive.source_mmap.clone();
+                let progress_guard = archive.progress.clone();
                 let archive_generation = state.archive_generation;
                 let source_label = state.source_label;
                 let source_path = state.source_path;
                 let entries = state.entries;
                 Task::perform(
                     async move {
+                        let _guard = FinishProgressOnDrop(progress_guard);
                         tokio::task::spawn_blocking(move || {
                             convert_bulk_entries(
                                 &entries,
@@ -5089,6 +5270,7 @@ impl App {
                         .unwrap_or_else(|error| Err(format!("task panicked: {error}")))
                     },
                     move |result| Message::BulkConvertApplied {
+                        target,
                         archive_index,
                         archive_generation,
                         source_label,
@@ -5103,13 +5285,11 @@ impl App {
                 source_label,
                 source_path,
                 result,
+                ..
             } => {
                 match result {
                     Ok(SavePatches(patches)) => {
                         let texture_count: usize = patches.len();
-                        if self.refuse_if_busy(archive_index) {
-                            return Task::none();
-                        }
                         let Some(archive) = self.editor.archives_mut().get_mut(archive_index)
                         else {
                             self.toast = Some(t::toast_archive_closed());
@@ -5198,7 +5378,7 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
-                if archive.progress.in_use() {
+                if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
@@ -5541,7 +5721,7 @@ impl App {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
-                if self.editor.archives()[index].progress.in_use() {
+                if self.archive_rewriting(index) {
                     self.deferred_imports.push(DeferredImport {
                         target,
                         checked,
@@ -5672,11 +5852,11 @@ impl App {
                     self.toast = Some(t::toast_target_archive_deselected());
                     return Task::none();
                 }
-                let Some(archive) = self.editor.archives().get(index) else {
+                if self.editor.archives().get(index).is_none() {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
-                };
-                if archive.progress.in_use() {
+                }
+                if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
                 }
@@ -5691,7 +5871,7 @@ impl App {
                 self.pending_folder_import = None;
                 Task::none()
             }
-            Message::FolderImportCompleted { index, result } => {
+            Message::FolderImportCompleted { index, result, .. } => {
                 match result {
                     Ok(outcome) => {
                         if !self.folder_import_target_matches(
@@ -5726,10 +5906,10 @@ impl App {
                 let Some((index, archive)) = self.editor.clone_selected_archive() else {
                     return Task::none();
                 };
-                if !archive.progress.try_start() {
+                let Some(target) = self.claim_archive_task(index, TaskKind::Reads) else {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
-                }
+                };
                 let mode = if self.last_export_selected_only {
                     ExportMode::Selected
                 } else {
@@ -5742,7 +5922,6 @@ impl App {
                     archive.last_export_folder = Some(folder.clone());
                 }
                 let progress_guard = archive.progress.clone();
-                let target = ArchiveTarget::from_archive(index, &archive);
                 let task = ExportTask::new(archive, folder, mode);
                 Task::perform(
                     async move {
@@ -6451,6 +6630,9 @@ impl App {
                     }
                     EntryAction::Rename => Task::done(Message::StartRename),
                     EntryAction::Delete => {
+                        if self.refuse_if_selected_busy() {
+                            return Task::none();
+                        }
                         self.editor.delete_selected();
                         Task::batch(vec![self.refresh_inspection(), Task::none()])
                     }
@@ -7358,10 +7540,10 @@ impl App {
                     self.toast = Some(t::toast_open_archive_to_validate());
                     return Task::none();
                 };
-                if !self.editor.archives()[archive_index].progress.try_start() {
+                let Some(target) = self.claim_archive_task(archive_index, TaskKind::Reads) else {
                     self.toast = Some(t::toast_task_running());
                     return Task::none();
-                }
+                };
                 // Picking a game both selects and persists the archive's
                 // target, then runs the validation against it.
                 let mut archive_path = None;
@@ -7381,7 +7563,6 @@ impl App {
                 // background scan.
                 let snapshot = self.editor.archives()[archive_index].clone();
                 let progress_guard = snapshot.progress.clone();
-                let target = ArchiveTarget::from_archive(archive_index, &snapshot);
                 let generation = snapshot.generation();
                 Task::perform(
                     async move {
@@ -7406,13 +7587,14 @@ impl App {
                 )
             }
             Message::CompatibilityValidated {
-                target,
+                target: archive_target,
                 generation,
                 result,
             } => {
                 match result {
                     Ok(report) => {
-                        let Some(archive_index) = self.resolve_archive_target(&target) else {
+                        let Some(archive_index) = self.resolve_archive_target(&archive_target)
+                        else {
                             self.toast = Some(t::toast_validated_archive_closed());
                             return Task::none();
                         };
@@ -7423,7 +7605,7 @@ impl App {
                             if self
                                 .pending_save
                                 .as_ref()
-                                .is_some_and(|pending| pending.index == archive_index)
+                                .is_some_and(|pending| pending.target == archive_target)
                             {
                                 self.pending_save = None;
                                 self.close_after_save = None;
@@ -7476,7 +7658,7 @@ impl App {
                         // A save may be waiting on this report: review it
                         // or continue silently.
                         if let Some(pending) = self.pending_save.take() {
-                            if pending.index != archive_index || pending.issue.is_some() {
+                            if pending.target != archive_target || pending.issue.is_some() {
                                 self.pending_save = Some(pending);
                             } else {
                                 let issue =
@@ -12019,6 +12201,7 @@ mod tests {
         let source_label = archive.file_name.clone();
         let source_path = archive.path.clone();
         let _ = app.update(Message::BulkConvertApplied {
+            target: first_target(&app),
             archive_index: 0,
             archive_generation,
             source_label,
@@ -12046,6 +12229,7 @@ mod tests {
         app.editor.archives_mut()[0].invalidate_entry_caches();
 
         let _ = app.update(Message::BulkConvertApplied {
+            target: first_target(&app),
             archive_index: 0,
             archive_generation,
             source_label,
@@ -12109,7 +12293,7 @@ mod tests {
 
         // Cancelling keeps the archive untouched.
         app.pending_save = Some(PendingSave {
-            index: 0,
+            target: first_target(&app),
             path,
             version: crate::parser::ImgVersion::One,
             remove_existing: true,
@@ -12161,8 +12345,16 @@ mod tests {
         let _ = app.update(Message::SaveCheckFixToggled(true));
         assert!(app.pending_save.as_ref().unwrap().fix);
 
-        // Confirming with repair returns a planning task first.
-        let messages = drain_task(app.update(Message::SaveCheckConfirmed));
+        // Confirming with repair returns a planning task first, and the plan
+        // holds the archive so no other task can start underneath it.
+        let planning = app.update(Message::SaveCheckConfirmed);
+        assert!(app.archive_task_running(0));
+        let _ = app.update(Message::PackArchive);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some(t::toast_operation_running().as_str())
+        );
+        let messages = drain_task(planning);
         let ready = messages
             .iter()
             .find(|message| matches!(message, Message::SaveFixesReady { .. }))
@@ -12179,6 +12371,9 @@ mod tests {
                 .any(|message| matches!(message, Message::SaveCompleted { .. })),
             "the save must run after planning: {messages:?}"
         );
+        for message in messages {
+            let _ = app.update(message);
+        }
 
         // A non-empty plan applies the overrides and dirties the archive.
         let patch = SavePatches(vec![(1, Arc::new(vec![9, 9, 9, 9]))]);
@@ -12384,12 +12579,13 @@ mod tests {
     }
 
     #[test]
-    fn edits_are_refused_while_the_archive_is_busy() {
+    fn edits_wait_for_rewriting_tasks_but_not_for_read_only_ones() {
         let mut app = test_app_with_entries();
         app.editor.select_entry(0, false, false);
-        assert!(app.editor.archives()[0].progress.try_start());
+        let save = app.claim_archive_task(0, TaskKind::Rewrites).unwrap();
 
         let _ = app.update(Message::DeleteSelected);
+        let _ = app.update(Message::EntryContextAction(EntryAction::Delete));
         let _ = app.update(Message::StartRename);
         assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
         assert!(!app.editor.archives()[0].entries[0].rename);
@@ -12398,9 +12594,127 @@ mod tests {
             Some(t::toast_operation_running().as_str())
         );
 
+        // Releasing the claim (what handling the result does) frees edits;
+        // an export or validation only reads, so it never blocks them.
+        app.tasks_in_flight
+            .retain(|task| Some(task.id) != save.task);
         app.editor.archives()[0].progress.finish();
+        let _ = app.claim_archive_task(0, TaskKind::Reads).unwrap();
         let _ = app.update(Message::DeleteSelected);
         assert_eq!(entry_names(&app), ["second.txd"]);
+    }
+
+    #[test]
+    fn the_claim_outlives_the_worker_until_its_result_is_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["mods"]);
+        app.editor.archives_mut()[0].dirty = true;
+        app.editor.select_entry(0, false, false);
+
+        let messages = drain_task(app.update(Message::SaveArchive));
+        // The worker is done and released `progress`, but the saved archive
+        // has not been swapped in yet: an edit now would be overwritten.
+        assert!(!app.editor.archives()[0].progress.in_use());
+        let _ = app.update(Message::DeleteSelected);
+        assert_eq!(entry_names(&app), ["entry.dff"]);
+
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert!(app.tasks_in_flight.is_empty());
+        let _ = app.update(Message::DeleteSelected);
+        assert!(app.editor.archives()[0].entries.is_empty());
+    }
+
+    #[test]
+    fn an_import_issued_before_a_save_as_follows_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["mods"]);
+        let before = first_target(&app);
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        let loose = write_import_files(&loose, &["late.txd"]);
+        let batch = crate::parser::prepare_import_batch(&loose, ImgVersion::Two);
+
+        run_message_waves(
+            &mut app,
+            vec![Message::SaveArchiveAsResult(Some(
+                crate::ui::dialogs::SaveArchiveChoice {
+                    path: dir.path().join("renamed.img"),
+                    version: ImgVersion::Two,
+                },
+            ))],
+        );
+        assert_eq!(
+            app.editor.archives()[0].file_name,
+            "renamed",
+            "{:?}",
+            app.toast
+        );
+
+        let _ = app.update(Message::ImportCompleted {
+            target: before,
+            checked: false,
+            on_duplicate: None,
+            result: Ok(batch),
+        });
+        assert!(
+            entry_names(&app).iter().any(|name| name == "late.txd"),
+            "the import must land on the renamed archive: {:?} / {:?}",
+            entry_names(&app),
+            app.toast
+        );
+    }
+
+    #[test]
+    fn a_waiting_save_keeps_its_archive_when_another_tab_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["first", "second"]);
+        app.editor.archives_mut()[1].target_game = Some("sa");
+        app.editor.archives_mut()[1].dirty = true;
+
+        // No report yet: the save validates first, then resumes.
+        let validation = app.update(Message::SaveArchive);
+        assert!(app.pending_save.is_some());
+        let _ = app.close_archive_at(0);
+        let follow_up: Vec<Message> = drain_task(validation);
+        run_message_waves(&mut app, follow_up);
+
+        assert!(app.pending_save.is_none());
+        assert_eq!(app.editor.archives().len(), 1);
+        assert_eq!(app.editor.archives()[0].file_name, "second");
+        assert!(
+            !app.editor.archives()[0].dirty,
+            "the save must run for the tab it was started on: {:?}",
+            app.toast
+        );
+    }
+
+    #[test]
+    fn a_closed_tabs_save_never_lands_on_the_reopened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["mods"]);
+        app.editor.archives_mut()[0].dirty = true;
+        let save = app.update(Message::SaveArchive);
+
+        let _ = app.close_archive_at(0);
+        let reopened = ArchiveInfo::open(dir.path().join("mods.img")).unwrap();
+        assert!(app.editor.add_opened_archive(reopened));
+        assert!(
+            !app.archive_task_running(0),
+            "the reopened tab is not busy with the closed tab's save"
+        );
+        app.editor.archives_mut()[0].entries[0].rename_for_version("kept.dff", ImgVersion::Two);
+
+        for message in drain_task(save) {
+            let _ = app.update(message);
+        }
+        assert_eq!(
+            entry_names(&app),
+            ["kept.dff"],
+            "the reopened tab's own edit must survive the old save's result"
+        );
+        assert_eq!(app.toast.as_deref(), Some("The archive is no longer open."));
     }
 
     #[test]
@@ -12712,7 +13026,7 @@ mod tests {
         // Pre-save report: Escape cancels the save and any guard chain.
         app.close_after_save = Some(first_target(&app));
         app.pending_save = Some(PendingSave {
-            index: 0,
+            target: first_target(&app),
             path: std::path::PathBuf::from("x.img"),
             version: crate::parser::ImgVersion::One,
             remove_existing: false,
