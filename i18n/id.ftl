@@ -431,6 +431,7 @@ toast-read-failed = Gagal membaca { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Impor dibatalkan.
+toast-import-waiting = Impor akan selesai setelah tugas arsip yang sedang berjalan selesai.
 toast-import-replaced = { $count } entri yang sudah ada diganti.
 toast-imported = { $count } berkas diimpor.
 toast-imported-unchecked = { $count } berkas diimpor — target validator belum ditetapkan, format tidak diperiksa.

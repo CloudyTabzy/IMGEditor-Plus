@@ -1131,6 +1131,17 @@ pub struct PendingImport {
     pub checks: Vec<crate::compat::scan::ImportFileCheck>,
 }
 
+/// An import that finished preparing while its archive was busy (saving,
+/// packing, folder import, export or validation). Those tasks work on a
+/// copy and save or swap it back, so the import waits until they end.
+#[derive(Debug, Clone)]
+pub struct DeferredImport {
+    pub target: ArchiveTarget,
+    pub checked: bool,
+    pub on_duplicate: Option<DuplicatePolicy>,
+    pub batch: crate::parser::PreparedImportBatch,
+}
+
 /// A prepared import paused because some files are named like entries
 /// already in the archive, or like each other.
 #[derive(Debug, Clone)]
@@ -1446,6 +1457,8 @@ pub struct App {
     /// Imports waiting on the duplicate-names dialog, which shows the
     /// front one. Batches for the same archive merge into one entry.
     pub pending_duplicates: VecDeque<PendingDuplicates>,
+    /// Imports waiting for their archive's running task to end.
+    pub deferred_imports: Vec<DeferredImport>,
     /// Paths accumulated from one OS drag-and-drop burst before flushing
     /// them as a single batch.
     pending_drop_paths: Vec<PathBuf>,
@@ -1811,6 +1824,7 @@ impl App {
             pending_folder_import: None,
             pending_import: None,
             pending_duplicates: VecDeque::new(),
+            deferred_imports: Vec::new(),
             pending_drop_paths: Vec::new(),
             drop_flush_scheduled: false,
             pending_save: None,
@@ -2117,6 +2131,57 @@ impl App {
         )
     }
 
+    /// Saving, packing and folder imports rewrite or swap the archive from a
+    /// copy taken when they started, so an edit made meanwhile would be
+    /// lost. Refuses (with a toast) while the archive at `index` is busy.
+    fn refuse_if_busy(&mut self, index: usize) -> bool {
+        let busy = self
+            .editor
+            .archives()
+            .get(index)
+            .is_some_and(|archive| archive.progress.in_use());
+        if busy {
+            self.toast = Some(t::toast_operation_running());
+        }
+        busy
+    }
+
+    fn refuse_if_selected_busy(&mut self) -> bool {
+        self.editor
+            .selected_archive()
+            .is_some_and(|index| self.refuse_if_busy(index))
+    }
+
+    /// Apply imports that waited for their archive's task to end.
+    fn resume_deferred_imports(&mut self) -> Task<Message> {
+        let waiting = std::mem::take(&mut self.deferred_imports);
+        let mut tasks = Vec::new();
+        for deferred in waiting {
+            let Some(index) = self.resolve_archive_target(&deferred.target) else {
+                self.toast = Some(t::toast_target_archive_closed());
+                continue;
+            };
+            if self.editor.archives()[index].progress.in_use() {
+                self.deferred_imports.push(deferred);
+                continue;
+            }
+            tasks.push(match deferred.on_duplicate {
+                Some(policy) => {
+                    self.apply_import(index, deferred.batch, deferred.checked, move |_| {
+                        policy == DuplicatePolicy::Replace
+                    })
+                }
+                None => self.apply_import_or_ask(
+                    index,
+                    deferred.target,
+                    deferred.checked,
+                    deferred.batch,
+                ),
+            });
+        }
+        Task::batch(tasks)
+    }
+
     /// A save under a new name (Save as) changes the archive's identity;
     /// work still waiting on it follows it to the new name.
     fn retarget_pending(&mut self, old: &ArchiveTarget, new: &ArchiveTarget) {
@@ -2128,6 +2193,11 @@ impl App {
         for pending in &mut self.pending_duplicates {
             if pending.target == *old {
                 pending.target = new.clone();
+            }
+        }
+        for deferred in &mut self.deferred_imports {
+            if deferred.target == *old {
+                deferred.target = new.clone();
             }
         }
     }
@@ -3700,12 +3770,16 @@ impl App {
             self.pending_import = None;
         }
         let editor = &self.editor;
-        self.pending_duplicates.retain(|pending| {
+        let open = |target: &ArchiveTarget| {
             editor
                 .archives()
                 .iter()
-                .any(|archive| pending.target.matches(archive))
-        });
+                .any(|archive| target.matches(archive))
+        };
+        self.pending_duplicates
+            .retain(|pending| open(&pending.target));
+        self.deferred_imports
+            .retain(|deferred| open(&deferred.target));
         self.active_viewer_entry = None;
         self.clear_viewer_load();
         self.viewer3d_handle.clear();
@@ -3998,6 +4072,23 @@ impl App {
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let ends_archive_task = matches!(
+            message,
+            Message::SaveCompleted { .. }
+                | Message::PackCompleted { .. }
+                | Message::FolderImportCompleted { .. }
+                | Message::ExportCompleted { .. }
+                | Message::CompatibilityValidated { .. }
+        );
+        let task = self.update_message(message);
+        if ends_archive_task && !self.deferred_imports.is_empty() {
+            let resumed = self.resume_deferred_imports();
+            return Task::batch([task, resumed]);
+        }
+        task
+    }
+
+    fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
             Message::NativeDialogFinished(inner) => {
@@ -4214,6 +4305,9 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
+                if self.refuse_if_busy(archive_index) {
+                    return Task::none();
+                }
                 let Some(entry_index) = self.editor.selected_entry() else {
                     self.toast = Some(t::toast_select_texture());
                     return Task::none();
@@ -4477,6 +4571,9 @@ impl App {
                             self.toast = Some(t::toast_archive_closed());
                             return Task::none();
                         };
+                        if self.refuse_if_busy(archive_index) {
+                            return Task::none();
+                        }
                         let archive = &mut self.editor.archives_mut()[archive_index];
                         if archive.generation() != generation {
                             self.toast = Some(t::toast_archive_changed_discarded());
@@ -4510,6 +4607,9 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
+                if self.refuse_if_busy(archive_index) {
+                    return Task::none();
+                }
                 let Some(archive) = self.editor.archives().get(archive_index) else {
                     return Task::none();
                 };
@@ -4729,6 +4829,10 @@ impl App {
                 let Some(state) = self.pending_new_txd.take() else {
                     return Task::none();
                 };
+                if self.refuse_if_busy(state.archive_index) {
+                    self.pending_new_txd = Some(state);
+                    return Task::none();
+                }
                 let mut name = state.texture_name.trim().to_string();
                 if name.is_empty() {
                     self.toast = Some(t::toast_txd_name_required());
@@ -4792,6 +4896,9 @@ impl App {
                     self.toast = Some(t::toast_no_archive_selected());
                     return Task::none();
                 };
+                if self.refuse_if_busy(archive_index) {
+                    return Task::none();
+                }
                 let Some(archive) = self.editor.archives().get(archive_index) else {
                     return Task::none();
                 };
@@ -4894,6 +5001,9 @@ impl App {
                     return Task::none();
                 };
                 let archive_index = state.archive_index;
+                if self.refuse_if_busy(archive_index) {
+                    return Task::none();
+                }
                 let Some(archive) = self.editor.archives().get(archive_index) else {
                     self.toast = Some(t::toast_archive_closed());
                     return Task::none();
@@ -4942,6 +5052,9 @@ impl App {
                 match result {
                     Ok(SavePatches(patches)) => {
                         let texture_count: usize = patches.len();
+                        if self.refuse_if_busy(archive_index) {
+                            return Task::none();
+                        }
                         let Some(archive) = self.editor.archives_mut().get_mut(archive_index)
                         else {
                             self.toast = Some(t::toast_archive_closed());
@@ -5367,6 +5480,16 @@ impl App {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
+                if self.editor.archives()[index].progress.in_use() {
+                    self.deferred_imports.push(DeferredImport {
+                        target,
+                        checked,
+                        on_duplicate,
+                        batch,
+                    });
+                    self.toast = Some(t::toast_import_waiting());
+                    return Task::none();
+                }
                 match on_duplicate {
                     Some(policy) => self.apply_import(index, batch, checked, move |_| {
                         policy == DuplicatePolicy::Replace
@@ -5400,6 +5523,10 @@ impl App {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
+                if self.refuse_if_busy(index) {
+                    self.pending_duplicates.push_front(pending);
+                    return Task::none();
+                }
                 let replacing: crate::collections::HashSet<compact_str::CompactString> = pending
                     .conflicts
                     .into_iter()
@@ -5935,11 +6062,17 @@ impl App {
                 Task::none()
             }
             Message::DeleteSelected => {
+                if self.refuse_if_selected_busy() {
+                    return Task::none();
+                }
                 self.editor.delete_selected();
                 let task = self.refresh_inspection();
                 Task::batch(vec![task, Task::none()])
             }
             Message::StartRename => {
+                if self.refuse_if_selected_busy() {
+                    return Task::none();
+                }
                 if let Some(index) = self.editor.selected_entry() {
                     if let Some(archive) = self
                         .editor
@@ -5963,6 +6096,9 @@ impl App {
                 Task::none()
             }
             Message::CommitRename => {
+                if self.refuse_if_selected_busy() {
+                    return Task::none();
+                }
                 let new_name = self.rename_buffer.clone();
                 // Keep the rename box open so the name can be fixed; storing
                 // it would make the saved archive unreadable.
@@ -8613,6 +8749,9 @@ impl App {
                 let Some(target) = state.hover_target else {
                     return Task::none();
                 };
+                if self.refuse_if_busy(state.source) || self.refuse_if_busy(target) {
+                    return Task::none();
+                }
                 self.move_entries_between_archives(state.source, target, state.indices());
                 Task::none()
             }
@@ -12075,6 +12214,61 @@ mod tests {
             );
         }
         app
+    }
+
+    #[test]
+    fn an_import_during_a_save_waits_and_lands_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["mods"]);
+        app.editor.archives_mut()[0].dirty = true;
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        let dropped = write_import_files(&loose, &["late.txd"]);
+
+        let save = app.update(Message::SaveArchive);
+        assert!(app.editor.archives()[0].progress.in_use());
+        run_message_waves(
+            &mut app,
+            dropped.into_iter().map(Message::FilesDropped).collect(),
+        );
+
+        assert_eq!(entry_names(&app), ["entry.dff"], "nothing lands mid-save");
+        assert_eq!(app.deferred_imports.len(), 1);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some(t::toast_import_waiting().as_str())
+        );
+
+        for message in drain_task(save) {
+            let _ = app.update(message);
+        }
+
+        assert!(app.deferred_imports.is_empty());
+        assert_eq!(entry_names(&app), ["entry.dff", "late.txd"]);
+        assert!(
+            app.editor.archives()[0].dirty,
+            "the import after the save is unsaved"
+        );
+    }
+
+    #[test]
+    fn edits_are_refused_while_the_archive_is_busy() {
+        let mut app = test_app_with_entries();
+        app.editor.select_entry(0, false, false);
+        assert!(app.editor.archives()[0].progress.try_start());
+
+        let _ = app.update(Message::DeleteSelected);
+        let _ = app.update(Message::StartRename);
+        assert_eq!(entry_names(&app), ["first.dff", "second.txd"]);
+        assert!(!app.editor.archives()[0].entries[0].rename);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some(t::toast_operation_running().as_str())
+        );
+
+        app.editor.archives()[0].progress.finish();
+        let _ = app.update(Message::DeleteSelected);
+        assert_eq!(entry_names(&app), ["second.txd"]);
     }
 
     #[test]

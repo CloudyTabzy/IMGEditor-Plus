@@ -461,6 +461,7 @@ toast-read-failed = Не удалось прочитать { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Импорт отменён.
+toast-import-waiting = Импорт завершится, когда закончится текущая операция с архивом.
 toast-import-replaced = Заменено существующих записей: { $count }.
 toast-imported = Импортировано файлов: { $count }.
 toast-imported-unchecked = Импортировано файлов: { $count }. Целевая игра не выбрана, поэтому форматы не проверялись.

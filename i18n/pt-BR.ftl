@@ -593,6 +593,7 @@ toast-read-failed = Falha ao ler { $name }: { $error }
 ## Toasts: import and export
 
 toast-import-cancelled = Importação cancelada.
+toast-import-waiting = A importação será concluída quando a tarefa em andamento no arquivo terminar.
 toast-import-replaced =
     { $count ->
         [0] { $count } entradas existentes foram substituídas.
