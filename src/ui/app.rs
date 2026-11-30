@@ -456,12 +456,12 @@ pub enum Message {
     SaveArchiveAs,
     SaveArchiveAsResult(Option<SaveArchiveChoice>),
     SaveCompleted {
-        index: usize,
+        target: ArchiveTarget,
         result: Result<ArchiveInfo, String>,
     },
     PackArchive,
     PackCompleted {
-        index: usize,
+        target: ArchiveTarget,
         result: Result<PackOutcome, String>,
     },
     CloseSelectedArchive,
@@ -476,7 +476,7 @@ pub enum Message {
     ImportReplaceFilesResult(Vec<PathBuf>),
     /// Pre-flight check finished for a candidate import.
     ImportPreflightCompleted {
-        target: ImportTarget,
+        target: ArchiveTarget,
         paths: Vec<PathBuf>,
         folder: Option<Box<(FolderImportPlan, DuplicatePolicy)>>,
         on_duplicate: Option<DuplicatePolicy>,
@@ -487,7 +487,7 @@ pub enum Message {
     /// User cancelled the import at the pre-flight dialog.
     ImportCheckCancelled,
     ImportCompleted {
-        target: ImportTarget,
+        target: ArchiveTarget,
         /// Whether the pre-flight format check ran (a target was set).
         checked: bool,
         /// `None` asks the user when a file is named like an existing entry.
@@ -528,7 +528,7 @@ pub enum Message {
     ExportSelected,
     ExportFolderResult(Option<PathBuf>),
     ExportCompleted {
-        index: usize,
+        target: ArchiveTarget,
         result: Result<(usize, Vec<String>), String>,
     },
     /// Export the selected archive's storage-order names in the compact
@@ -739,7 +739,9 @@ pub enum Message {
     ReplaceConfirmed,
     /// Background replacement finished.
     ReplaceApplied {
-        archive_index: usize,
+        target: ArchiveTarget,
+        /// The archive's entry generation when the replace was confirmed.
+        generation: u64,
         entry_index: usize,
         result: Result<AppliedBytes, String>,
     },
@@ -791,7 +793,9 @@ pub enum Message {
     CloseTextureFullscreen,
     /// Background header repair finished; apply the patches and save.
     SaveFixesReady {
-        index: usize,
+        target: ArchiveTarget,
+        /// The archive's entry generation the patches were planned for.
+        generation: u64,
         patches: SavePatches,
         path: PathBuf,
         version: crate::parser::ImgVersion,
@@ -827,7 +831,9 @@ pub enum Message {
         hint: Option<crate::compat::hint::TargetHint>,
     },
     CompatibilityValidated {
-        archive_index: usize,
+        target: ArchiveTarget,
+        /// The archive's entry generation the scan read.
+        generation: u64,
         result: Result<crate::compat::scan::ScanReport, String>,
     },
 
@@ -1075,19 +1081,22 @@ pub enum Pane {
     Info,
 }
 
-/// Stable identity for an archive targeted by an asynchronous import.
+/// Stable identity for an archive targeted by an asynchronous task (import,
+/// save, pack, export, validation, texture replace).
 ///
 /// Carrying name and path alongside the slot index lets completions and
 /// pre-flight confirmations survive another tab closing (which shifts
 /// indices) and discard safely if the target archive itself was closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportTarget {
+/// Two targets are equal when they name the same archive; `index` is only
+/// the slot where it was last seen.
+#[derive(Debug, Clone)]
+pub struct ArchiveTarget {
     pub index: usize,
     pub file_name: String,
     pub path: Option<PathBuf>,
 }
 
-impl ImportTarget {
+impl ArchiveTarget {
     fn from_archive(index: usize, archive: &ArchiveInfo) -> Self {
         Self {
             index,
@@ -1101,11 +1110,19 @@ impl ImportTarget {
     }
 }
 
+impl PartialEq for ArchiveTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_name == other.file_name && self.path == other.path
+    }
+}
+
+impl Eq for ArchiveTarget {}
+
 /// An import paused at the pre-flight format-check dialog because at
 /// least one file carries a format the target engine cannot consume.
 #[derive(Debug, Clone)]
 pub struct PendingImport {
-    pub target: ImportTarget,
+    pub target: ArchiveTarget,
     pub paths: Vec<PathBuf>,
     /// Folder imports resume through their plan + chosen duplicate policy.
     pub folder: Option<(FolderImportPlan, DuplicatePolicy)>,
@@ -1118,7 +1135,7 @@ pub struct PendingImport {
 /// already in the archive, or like each other.
 #[derive(Debug, Clone)]
 pub struct PendingDuplicates {
-    pub target: ImportTarget,
+    pub target: ArchiveTarget,
     pub checked: bool,
     pub batch: crate::parser::PreparedImportBatch,
     /// The colliding names, once each, in batch order, with the ticks.
@@ -1464,9 +1481,9 @@ pub struct App {
     pub texture_fullscreen: Option<TextureSnapshot>,
     /// Close/quit waiting on the unsaved-changes guard.
     pub pending_close: Option<PendingClose>,
-    /// After a successful save of this archive index, close it (the
+    /// After a successful save of this archive, close it (the
     /// unsaved-changes guard's "Save" path).
-    pub close_after_save: Option<usize>,
+    pub close_after_save: Option<ArchiveTarget>,
     /// Window being faded out before closing.
     pub quitting: Option<iced::window::Id>,
     /// True while a native OS file/folder dialog is opening or displayed.
@@ -2020,7 +2037,7 @@ impl App {
         )
     }
 
-    pub(crate) fn resolve_import_target(&self, target: &ImportTarget) -> Option<usize> {
+    pub(crate) fn resolve_archive_target(&self, target: &ArchiveTarget) -> Option<usize> {
         let archives = self.editor.archives();
         if archives
             .get(target.index)
@@ -2043,7 +2060,7 @@ impl App {
         let Some(archive) = self.editor.archives().get(index) else {
             return Task::none();
         };
-        let target_info = ImportTarget::from_archive(index, archive);
+        let target_info = ArchiveTarget::from_archive(index, archive);
         let version = archive.version;
         let Some(target) = archive
             .target_game
@@ -2077,7 +2094,7 @@ impl App {
     }
 
     fn import_archive_task(
-        target: ImportTarget,
+        target: ArchiveTarget,
         version: ImgVersion,
         paths: Vec<PathBuf>,
         checked: bool,
@@ -2100,6 +2117,21 @@ impl App {
         )
     }
 
+    /// A save under a new name (Save as) changes the archive's identity;
+    /// work still waiting on it follows it to the new name.
+    fn retarget_pending(&mut self, old: &ArchiveTarget, new: &ArchiveTarget) {
+        if let Some(pending) = self.pending_import.as_mut()
+            && pending.target == *old
+        {
+            pending.target = new.clone();
+        }
+        for pending in &mut self.pending_duplicates {
+            if pending.target == *old {
+                pending.target = new.clone();
+            }
+        }
+    }
+
     /// Apply a batch unless some files are named like entries already in
     /// the archive; then park it for the duplicate-names dialog. A batch
     /// for an archive that already has one waiting joins it, so the user
@@ -2107,7 +2139,7 @@ impl App {
     fn apply_import_or_ask(
         &mut self,
         index: usize,
-        target: ImportTarget,
+        target: ArchiveTarget,
         checked: bool,
         batch: crate::parser::PreparedImportBatch,
     ) -> Task<Message> {
@@ -3663,7 +3695,7 @@ impl App {
         if self
             .pending_import
             .as_ref()
-            .is_some_and(|pending| self.resolve_import_target(&pending.target).is_none())
+            .is_some_and(|pending| self.resolve_archive_target(&pending.target).is_none())
         {
             self.pending_import = None;
         }
@@ -3784,6 +3816,8 @@ impl App {
                 issue: None,
                 fix: false,
             });
+            let target = ArchiveTarget::from_archive(index, &archive);
+            let generation = archive.generation();
             return Task::perform(
                 async move {
                     let _guard = FinishProgressOnDrop(progress_guard);
@@ -3800,7 +3834,8 @@ impl App {
                     .unwrap_or_else(|err| Err(anyhow::anyhow!("task panicked: {err}")))
                 },
                 move |result| Message::CompatibilityValidated {
-                    archive_index: index,
+                    target,
+                    generation,
                     result: result.map_err(|err| format!("{err}")),
                 },
             );
@@ -3837,6 +3872,7 @@ impl App {
         }
         self.release_mmaps_for_path(&path);
         let progress_guard = archive.progress.clone();
+        let target = ArchiveTarget::from_archive(index, &archive);
         let task = SaveTask::new(archive, path, version).remove_existing(remove_existing);
         Task::perform(
             async move {
@@ -3846,7 +3882,7 @@ impl App {
                     .map_err(|e| format!("save task panicked: {e}"))?
                     .map_err(|e| e.to_string())
             },
-            move |result| Message::SaveCompleted { index, result },
+            move |result| Message::SaveCompleted { target, result },
         )
     }
 
@@ -3915,6 +3951,7 @@ impl App {
         }
         self.release_mmaps_for_path(&path);
         let progress_guard = archive.progress.clone();
+        let target = ArchiveTarget::from_archive(index, &archive);
         let task = PackTask::new(archive, path, version);
         Task::perform(
             async move {
@@ -3924,7 +3961,7 @@ impl App {
                     .map_err(|e| format!("pack task panicked: {e}"))?
                     .map_err(|e| e.to_string())
             },
-            move |result| Message::PackCompleted { index, result },
+            move |result| Message::PackCompleted { target, result },
         )
     }
 
@@ -4096,7 +4133,8 @@ impl App {
                 {
                     // Plan and patch on a background task so a big
                     // archive never freezes the dialog.
-                    let index = pending.index;
+                    let target = ArchiveTarget::from_archive(pending.index, &archive);
+                    let generation = archive.generation();
                     let path = pending.path;
                     let version = pending.version;
                     let remove_existing = pending.remove_existing;
@@ -4110,7 +4148,8 @@ impl App {
                             .unwrap_or_default()
                         },
                         move |patches| Message::SaveFixesReady {
-                            index,
+                            target,
+                            generation,
                             patches: SavePatches(patches),
                             path,
                             version,
@@ -4133,17 +4172,25 @@ impl App {
                 Task::none()
             }
             Message::SaveFixesReady {
-                index,
+                target,
+                generation,
                 patches,
                 path,
                 version,
                 remove_existing,
             } => {
                 let patched = patches.len();
-                let Some(archive) = self.editor.archives_mut().get_mut(index) else {
+                let Some(index) = self.resolve_archive_target(&target) else {
+                    self.close_after_save = None;
                     self.toast = Some(t::toast_archive_closed());
                     return Task::none();
                 };
+                let archive = &mut self.editor.archives_mut()[index];
+                if archive.generation() != generation {
+                    self.close_after_save = None;
+                    self.toast = Some(t::toast_archive_changed_discarded());
+                    return Task::none();
+                }
                 for (entry_index, bytes) in patches.0 {
                     if let Some(entry) = archive.entries.get_mut(entry_index) {
                         entry.override_bytes = Some(bytes);
@@ -4383,11 +4430,13 @@ impl App {
                 let texture_index = state.texture_index;
                 let entry = state.entry.clone();
                 let archive_path = state.archive_path.clone();
-                let source_mmap = self
-                    .editor
-                    .archives()
-                    .get(archive_index)
-                    .and_then(|archive| archive.source_mmap.clone());
+                let Some(archive) = self.editor.archives().get(archive_index) else {
+                    self.toast = Some(t::toast_archive_closed());
+                    return Task::none();
+                };
+                let target = ArchiveTarget::from_archive(archive_index, archive);
+                let generation = archive.generation();
+                let source_mmap = archive.source_mmap.clone();
                 let plan = state.plan.clone();
                 Task::perform(
                     async move {
@@ -4409,31 +4458,40 @@ impl App {
                         .unwrap_or_else(|error| Err(format!("task panicked: {error}")))
                     },
                     move |result| Message::ReplaceApplied {
-                        archive_index,
+                        target,
+                        generation,
                         entry_index,
                         result: result.map(AppliedBytes),
                     },
                 )
             }
             Message::ReplaceApplied {
-                archive_index,
+                target,
+                generation,
                 entry_index,
                 result,
             } => {
                 match result {
                     Ok(AppliedBytes(bytes)) => {
-                        let Some(archive) = self.editor.archives_mut().get_mut(archive_index)
-                        else {
+                        let Some(archive_index) = self.resolve_archive_target(&target) else {
                             self.toast = Some(t::toast_archive_closed());
                             return Task::none();
                         };
+                        let archive = &mut self.editor.archives_mut()[archive_index];
+                        if archive.generation() != generation {
+                            self.toast = Some(t::toast_archive_changed_discarded());
+                            return Task::none();
+                        }
                         if let Some(entry) = archive.entries.get_mut(entry_index) {
                             entry.override_bytes = Some(bytes);
                         }
                         archive.dirty = true;
                         archive.invalidate_entry_caches_keeping_report();
                         self.toast = Some(t::toast_texture_replaced());
-                        return self.decode_texture_entry(entry_index);
+                        if self.editor.selected_archive() == Some(archive_index) {
+                            return self.decode_texture_entry(entry_index);
+                        }
+                        return Task::none();
                     }
                     Err(error) => {
                         self.toast = Some(t::toast_replace_failed(error.to_string()));
@@ -4925,18 +4983,32 @@ impl App {
                 Task::none()
             }
 
-            Message::SaveCompleted { index, result } => {
+            Message::SaveCompleted { target, result } => {
                 match result {
                     Ok(archive) => {
+                        let Some(index) = self.resolve_archive_target(&target) else {
+                            // The tab was closed while saving: the file is
+                            // written, and no other tab may take its place.
+                            self.restore_missing_mmaps();
+                            if self.close_after_save.as_ref() == Some(&target) {
+                                self.close_after_save = None;
+                            }
+                            self.toast = Some(t::toast_archive_closed());
+                            return Task::none();
+                        };
+                        let saved = ArchiveTarget::from_archive(index, &archive);
                         self.editor.replace_archive(index, archive);
                         self.restore_missing_mmaps();
                         if let Some(archive) = self.editor.archives_mut().get_mut(index) {
                             Self::adopt_target(&self.config, archive);
                         }
+                        if saved != target {
+                            self.retarget_pending(&target, &saved);
+                        }
                         self.toast = Some(t::toast_archive_saved());
                         // The unsaved-changes guard may have saved in
                         // order to close: finish the close now.
-                        if self.close_after_save == Some(index) {
+                        if self.close_after_save.as_ref() == Some(&target) {
                             self.close_after_save = None;
                             return self.close_archive_at(index);
                         }
@@ -4970,9 +5042,14 @@ impl App {
                 let version = archive.version;
                 self.run_pack(index, archive, path, version)
             }
-            Message::PackCompleted { index, result } => {
+            Message::PackCompleted { target, result } => {
                 match result {
                     Ok(outcome) => {
+                        let Some(index) = self.resolve_archive_target(&target) else {
+                            self.restore_missing_mmaps();
+                            self.toast = Some(t::toast_archive_closed());
+                            return Task::none();
+                        };
                         let reclaimed = outcome.stats.reclaimed_bytes();
                         let packed = outcome.stats.packed_bytes;
                         self.editor.replace_archive(index, outcome.archive);
@@ -5077,7 +5154,7 @@ impl App {
                             return Task::none();
                         };
                         self.pending_close = None;
-                        self.close_after_save = Some(index);
+                        self.close_after_save = Some(ArchiveTarget::from_archive(index, &archive));
                         // Route through the normal save (and its pre-save
                         // report when one is needed).
                         let Some(path) = archive.path.clone() else {
@@ -5228,7 +5305,7 @@ impl App {
                     }
                     return Task::none();
                 }
-                let Some(index) = self.resolve_import_target(&target) else {
+                let Some(index) = self.resolve_archive_target(&target) else {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
@@ -5247,7 +5324,7 @@ impl App {
                 let Some(pending) = self.pending_import.take() else {
                     return Task::none();
                 };
-                let Some(index) = self.resolve_import_target(&pending.target) else {
+                let Some(index) = self.resolve_archive_target(&pending.target) else {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
@@ -5286,7 +5363,7 @@ impl App {
                         return Task::none();
                     }
                 };
-                let Some(index) = self.resolve_import_target(&target) else {
+                let Some(index) = self.resolve_archive_target(&target) else {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
@@ -5319,7 +5396,7 @@ impl App {
                 let Some(pending) = self.pending_duplicates.pop_front() else {
                     return Task::none();
                 };
-                let Some(index) = self.resolve_import_target(&pending.target) else {
+                let Some(index) = self.resolve_archive_target(&pending.target) else {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
                 };
@@ -5477,6 +5554,7 @@ impl App {
                     archive.last_export_folder = Some(folder.clone());
                 }
                 let progress_guard = archive.progress.clone();
+                let target = ArchiveTarget::from_archive(index, &archive);
                 let task = ExportTask::new(archive, folder, mode);
                 Task::perform(
                     async move {
@@ -5486,13 +5564,16 @@ impl App {
                             .map_err(|e| format!("export task panicked: {e}"))?
                             .map_err(|e| e.to_string())
                     },
-                    move |result| Message::ExportCompleted { index, result },
+                    move |result| Message::ExportCompleted { target, result },
                 )
             }
             Message::ExportFolderResult(None) => Task::none(),
 
-            Message::ExportCompleted { index, result } => {
-                if let Some(archive) = self.editor.archives_mut().get_mut(index) {
+            Message::ExportCompleted { target, result } => {
+                let index = self.resolve_archive_target(&target);
+                if let Some(archive) =
+                    index.and_then(|index| self.editor.archives_mut().get_mut(index))
+                {
                     match result {
                         Ok((count, names)) => {
                             archive.export_status = ExportStatus::Done;
@@ -7086,6 +7167,8 @@ impl App {
                 // background scan.
                 let snapshot = self.editor.archives()[archive_index].clone();
                 let progress_guard = snapshot.progress.clone();
+                let target = ArchiveTarget::from_archive(archive_index, &snapshot);
+                let generation = snapshot.generation();
                 Task::perform(
                     async move {
                         let _guard = FinishProgressOnDrop(progress_guard);
@@ -7102,22 +7185,38 @@ impl App {
                         .unwrap_or_else(|err| Err(anyhow::anyhow!("task panicked: {err}")))
                     },
                     move |result| Message::CompatibilityValidated {
-                        archive_index,
+                        target,
+                        generation,
                         result: result.map_err(|err| format!("{err}")),
                     },
                 )
             }
             Message::CompatibilityValidated {
-                archive_index,
+                target,
+                generation,
                 result,
             } => {
                 match result {
                     Ok(report) => {
-                        let Some(archive) = self.editor.archives_mut().get_mut(archive_index)
-                        else {
+                        let Some(archive_index) = self.resolve_archive_target(&target) else {
                             self.toast = Some(t::toast_validated_archive_closed());
                             return Task::none();
                         };
+                        let archive = &mut self.editor.archives_mut()[archive_index];
+                        if archive.generation() != generation {
+                            // Row verdicts are keyed by entry index; a scan of
+                            // entries that changed since would mark wrong rows.
+                            if self
+                                .pending_save
+                                .as_ref()
+                                .is_some_and(|pending| pending.index == archive_index)
+                            {
+                                self.pending_save = None;
+                                self.close_after_save = None;
+                            }
+                            self.toast = Some(t::toast_archive_changed_discarded());
+                            return Task::none();
+                        }
                         let errors = report.error_count();
                         let warnings = report.warning_count();
                         let target = report.target.unwrap_or("gta3");
@@ -10255,6 +10354,10 @@ mod tests {
         app
     }
 
+    fn first_target(app: &App) -> ArchiveTarget {
+        ArchiveTarget::from_archive(0, &app.editor.archives()[0])
+    }
+
     fn test_app_with_entries() -> App {
         let mut app = test_app();
         app.editor.new_archive();
@@ -11176,7 +11279,8 @@ mod tests {
             .insert("DIMS_NOT_POT", Severity::Error);
 
         let _ = app.update(Message::CompatibilityValidated {
-            archive_index: 0,
+            target: first_target(&app),
+            generation: app.editor.archives()[0].generation(),
             result: Ok(report),
         });
 
@@ -11321,7 +11425,8 @@ mod tests {
     fn replace_applied_sets_the_override_and_dirties() {
         let mut app = test_app_with_entries();
         let task = app.update(Message::ReplaceApplied {
-            archive_index: 0,
+            target: first_target(&app),
+            generation: app.editor.archives()[0].generation(),
             entry_index: 1,
             result: Ok(AppliedBytes(Arc::new(vec![1, 2, 3]))),
         });
@@ -11827,7 +11932,8 @@ mod tests {
         // A non-empty plan applies the overrides and dirties the archive.
         let patch = SavePatches(vec![(1, Arc::new(vec![9, 9, 9, 9]))]);
         let task = app.update(Message::SaveFixesReady {
-            index: 0,
+            target: first_target(&app),
+            generation: app.editor.archives()[0].generation(),
             patches: patch,
             path,
             version: crate::parser::ImgVersion::One,
@@ -11940,6 +12046,103 @@ mod tests {
         assert_eq!(app.editor.archives().len(), 1);
     }
 
+    /// A VER2 archive on disk with one 1-sector entry per name.
+    fn write_v2_archive(path: &std::path::Path, names: &[&str]) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"VER2");
+        bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for (index, name) in names.iter().enumerate() {
+            bytes.extend_from_slice(&(index as u32 + 1).to_le_bytes());
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.extend_from_slice(&crate::parser::encode_entry_name(name));
+        }
+        bytes.resize(2048, 0);
+        for index in 0..names.len() {
+            bytes.extend_from_slice(&[b'A' + index as u8; 2048]);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn app_with_archives(dir: &std::path::Path, names: &[&str]) -> App {
+        let mut app = test_app();
+        for name in names {
+            let path = dir.join(format!("{name}.img"));
+            write_v2_archive(&path, &["entry.dff"]);
+            assert!(
+                app.editor
+                    .add_opened_archive(ArchiveInfo::open(&path).unwrap())
+            );
+        }
+        app
+    }
+
+    #[test]
+    fn a_save_lands_on_its_own_tab_when_another_tab_closes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["first", "second"]);
+        app.editor.archives_mut()[1].dirty = true;
+
+        let task = app.update(Message::SaveArchive);
+        let _ = app.close_archive_at(0);
+        for message in drain_task(task) {
+            let _ = app.update(message);
+        }
+
+        assert_eq!(app.editor.archives().len(), 1);
+        assert_eq!(app.editor.archives()[0].file_name, "second");
+        assert!(!app.editor.archives()[0].dirty);
+    }
+
+    #[test]
+    fn closing_the_saving_tab_never_hands_its_save_to_another_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["first", "second"]);
+        app.editor.select_archive(0);
+        app.editor.archives_mut()[0].dirty = true;
+
+        let task = app.update(Message::SaveArchive);
+        let _ = app.close_archive_at(0);
+        for message in drain_task(task) {
+            let _ = app.update(message);
+        }
+
+        assert_eq!(app.editor.archives().len(), 1);
+        assert_eq!(
+            app.editor.archives()[0].file_name,
+            "second",
+            "the tab that slid into slot 0 must not be replaced by the closed tab's save"
+        );
+        assert_eq!(app.toast.as_deref(), Some("The archive is no longer open."));
+    }
+
+    #[test]
+    fn results_for_entries_that_changed_meanwhile_are_discarded() {
+        let mut app = test_app_with_entries();
+        let target = first_target(&app);
+        let stale = app.editor.archives()[0].generation();
+        app.editor.archives_mut()[0].invalidate_entry_caches_keeping_report();
+
+        let _ = app.update(Message::ReplaceApplied {
+            target: target.clone(),
+            generation: stale,
+            entry_index: 1,
+            result: Ok(AppliedBytes(Arc::new(vec![1, 2, 3]))),
+        });
+        assert!(app.editor.archives()[0].entries[1].override_bytes.is_none());
+
+        let _ = app.update(Message::CompatibilityValidated {
+            target,
+            generation: stale,
+            result: Ok(crate::compat::scan::ScanReport::default()),
+        });
+        assert!(app.editor.archives()[0].compat_report.is_none());
+        assert_eq!(
+            app.toast.as_deref(),
+            Some(t::toast_archive_changed_discarded().as_str())
+        );
+    }
+
     #[test]
     fn saving_or_packing_clears_the_unsaved_changes_guard() {
         // Issue #1 follow-up: replace > save (or pack) > close still asked
@@ -12016,7 +12219,7 @@ mod tests {
 
         let _ = app.update(Message::CloseArchiveTab(0));
         let task = app.update(Message::CloseGuardSave);
-        assert_eq!(app.close_after_save, Some(0));
+        assert_eq!(app.close_after_save, Some(first_target(&app)));
         let messages = drain_task(task);
         let saved = messages
             .iter()
@@ -12087,7 +12290,7 @@ mod tests {
         assert_eq!(app.editor.archives().len(), 1, "archive stays open");
 
         // Pre-save report: Escape cancels the save and any guard chain.
-        app.close_after_save = Some(0);
+        app.close_after_save = Some(first_target(&app));
         app.pending_save = Some(PendingSave {
             index: 0,
             path: std::path::PathBuf::from("x.img"),
@@ -12142,10 +12345,8 @@ mod tests {
         assert!(
             matches!(
                 messages.as_slice(),
-                [Message::CompatibilityValidated {
-                    archive_index: 0,
-                    ..
-                }]
+                [Message::CompatibilityValidated { target, .. }]
+                    if target.index == 0
             ),
             "validation must report back: {messages:?}"
         );

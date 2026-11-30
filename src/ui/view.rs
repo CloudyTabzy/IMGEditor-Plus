@@ -3810,7 +3810,7 @@ fn build_unsaved_dialog(app: &App) -> Option<Element<'_, Message>> {
 fn build_import_preflight(app: &App) -> Option<Element<'_, Message>> {
     let pending = app.pending_import.as_ref()?;
     let target = app
-        .resolve_import_target(&pending.target)
+        .resolve_archive_target(&pending.target)
         .and_then(|index| app.editor.archives().get(index))
         .and_then(|archive| archive.target_game)
         .and_then(crate::compat::games::profile_by_id)

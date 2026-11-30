@@ -565,6 +565,7 @@ toast-convert-only-txd = Apenas entradas TXD podem ser convertidas — nenhuma d
 toast-convert-all-native = Todas as texturas selecionadas já são nativas para o destino.
 toast-archive-changed-after-plan = O arquivo mudou depois que esta conversão foi planejada; tente novamente.
 toast-archive-changed-during = O arquivo mudou durante a conversão; resultados obsoletos foram descartados.
+toast-archive-changed-discarded = O arquivo mudou enquanto a tarefa era executada; os resultados foram descartados. Execute-a novamente.
 toast-converted =
     { $count ->
         [0] { $count } entradas convertidas — salve o arquivo para gravá-las.

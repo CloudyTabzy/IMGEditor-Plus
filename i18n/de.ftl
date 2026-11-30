@@ -535,6 +535,7 @@ toast-convert-only-txd = Nur TXD-Einträge können konvertiert werden – keiner
 toast-convert-all-native = Alle ausgewählten Texturen sind bereits nativ für das Ziel.
 toast-archive-changed-after-plan = Das Archiv hat sich geändert, nachdem diese Konvertierung geplant wurde; bitte erneut versuchen.
 toast-archive-changed-during = Das Archiv hat sich während der Konvertierung geändert; veraltete Ergebnisse wurden verworfen.
+toast-archive-changed-discarded = Das Archiv hat sich während der Aufgabe geändert; die Ergebnisse wurden verworfen. Führe sie erneut aus.
 toast-converted =
     { $count ->
         [one] { $count } Eintrag konvertiert – speichere das Archiv, um ihn zu schreiben.

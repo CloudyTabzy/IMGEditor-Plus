@@ -418,6 +418,7 @@ toast-convert-only-txd = Hanya entri TXD yang dapat dikonversi — tidak ada ent
 toast-convert-all-native = Semua tekstur yang dipilih sudah asli untuk target.
 toast-archive-changed-after-plan = Arsip berubah setelah konversi ini direncanakan; coba lagi.
 toast-archive-changed-during = Arsip berubah selama konversi; hasil usang dibuang.
+toast-archive-changed-discarded = Arsip berubah selama tugas berjalan, jadi hasilnya dibuang. Jalankan lagi.
 toast-converted = { $count } entri dikonversi — simpan arsip untuk menulisnya.
 toast-conversion-failed = Konversi gagal: { $error }
 toast-no-decoded-textures = Tidak ada tekstur terdekode untuk diekspor.

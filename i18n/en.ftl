@@ -537,6 +537,7 @@ toast-convert-only-txd = Only TXD entries can be converted - none of the selecte
 toast-convert-all-native = Every selected texture is already native for the target.
 toast-archive-changed-after-plan = The archive changed after this conversion was planned; please retry.
 toast-archive-changed-during = The archive changed during conversion; stale results were discarded.
+toast-archive-changed-discarded = The archive changed while that task ran, so its results were discarded. Run it again.
 toast-converted =
     { $count ->
         [one] Converted { $count } entry - save the archive to write it.
