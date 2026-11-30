@@ -80,6 +80,16 @@ impl SaveTask {
         } else {
             progress.set_percentage(1.0);
             archive.dirty = false;
+            // The written file holds every entry at its new offset. Reading
+            // from it from now on means deleting or editing an imported
+            // source file after the save can no longer change or break the
+            // archive's contents.
+            for entry in &mut archive.entries {
+                entry.imported = false;
+                entry.source_path = None;
+                entry.override_bytes = None;
+            }
+            archive.inspection_cache.clear();
             archive.add_log(t::log_archive_saved());
         }
         // Must run on every path: a successful save that skipped this
@@ -818,6 +828,42 @@ mod tests {
             "a successful save must release the progress slot"
         );
         assert_eq!(saved.progress.percentage(), 1.0);
+    }
+
+    #[test]
+    fn saved_entries_read_from_the_archive_not_their_sources() {
+        for (version, file) in [(ImgVersion::One, "v1.img"), (ImgVersion::Two, "v2.img")] {
+            let dir = tempfile::tempdir().unwrap();
+            let loose = dir.path().join("skin.dff");
+            std::fs::write(&loose, b"LOOSE-SKIN").unwrap();
+            let mut archive = ArchiveInfo::new("new", true, version);
+            crate::parser::import_entry(&mut archive, &loose, false).unwrap();
+            let mut patched = EntryInfo::new_for_version("patched.txd", version);
+            patched.override_bytes = Some(std::sync::Arc::new(b"PATCHED".to_vec()));
+            patched.sector = 1;
+            archive.entries.push(patched);
+            let path = dir.path().join(file);
+
+            let saved = SaveTask::new(archive, path.clone(), version)
+                .run_blocking()
+                .unwrap();
+            std::fs::remove_file(&loose).unwrap();
+
+            for entry in &saved.entries {
+                assert!(!entry.imported && entry.source_path.is_none());
+                assert!(entry.override_bytes.is_none());
+            }
+            let skin = read_entry_data(&saved, &saved.entries[0]).unwrap();
+            assert!(skin.starts_with(b"LOOSE-SKIN"), "{version:?}");
+            let txd = read_entry_data(&saved, &saved.entries[1]).unwrap();
+            assert!(txd.starts_with(b"PATCHED"), "{version:?}");
+
+            let resaved = SaveTask::new(saved, path, version)
+                .run_blocking()
+                .expect("a second save must not need the deleted source file");
+            let skin = read_entry_data(&resaved, &resaved.entries[0]).unwrap();
+            assert!(skin.starts_with(b"LOOSE-SKIN"), "{version:?}");
+        }
     }
 
     #[test]

@@ -5118,6 +5118,9 @@ impl App {
                         if saved != target {
                             self.retarget_pending(&target, &saved);
                         }
+                        if self.editor.selected_archive() == Some(index) {
+                            let _ = self.refresh_inspection();
+                        }
                         self.toast = Some(t::toast_archive_saved());
                         // The unsaved-changes guard may have saved in
                         // order to close: finish the close now.
@@ -5167,6 +5170,9 @@ impl App {
                         let packed = outcome.stats.packed_bytes;
                         self.editor.replace_archive(index, outcome.archive);
                         self.restore_missing_mmaps();
+                        if self.editor.selected_archive() == Some(index) {
+                            let _ = self.refresh_inspection();
+                        }
                         self.toast = if reclaimed > 0 {
                             Some(t::toast_packed(
                                 format_byte_count(reclaimed),
@@ -12372,11 +12378,13 @@ mod tests {
             run_message_waves(&mut app, vec![finish.clone()]);
 
             let archive = &app.editor.archives()[0];
-            assert!(
-                archive.entries[0].imported,
-                "{finish:?} kept the replacement"
-            );
             assert!(!archive.dirty, "{finish:?} must leave the archive clean");
+            std::fs::remove_dir_all(&loose).unwrap();
+            let saved = crate::parser::read_entry_data(archive, &archive.entries[0]).unwrap();
+            assert!(
+                saved.starts_with(b"skin.dff"),
+                "{finish:?} must read the replacement from the archive, not the loose file"
+            );
             let _ = app.update(Message::WindowCloseRequested(iced::window::Id::unique()));
             assert!(
                 app.pending_close.is_none(),
