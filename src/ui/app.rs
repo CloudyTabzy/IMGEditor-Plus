@@ -1081,6 +1081,36 @@ pub enum Pane {
     Info,
 }
 
+/// A free name for an entry moved into an archive that already uses its
+/// name: `name.bak`, then `name~2.bak`, `name~3.bak`…, with `name` shortened
+/// so the result always fits the archive's name field.
+fn backup_entry_name(
+    name: &str,
+    taken: &crate::collections::HashSet<compact_str::CompactString>,
+    version: ImgVersion,
+) -> compact_str::CompactString {
+    for attempt in 1_u32.. {
+        let suffix = if attempt == 1 {
+            ".bak".to_string()
+        } else {
+            format!("~{attempt}.bak")
+        };
+        let mut keep = name.len();
+        let candidate = loop {
+            let candidate = format!("{}{suffix}", &name[..keep]);
+            if keep == 0 || crate::parser::entry_name_problem(&candidate, version).is_none() {
+                break candidate;
+            }
+            keep -= 1;
+        };
+        let lower = crate::collections::compact_to_lowercase(&candidate);
+        if !taken.contains(&lower) {
+            return compact_str::CompactString::from(candidate);
+        }
+    }
+    unreachable!("a finite name set always leaves a free numbered name")
+}
+
 /// Stable identity for an archive targeted by an asynchronous task (import,
 /// save, pack, export, validation, texture replace).
 ///
@@ -8807,6 +8837,7 @@ impl App {
         }
 
         let search = self.search.clone();
+        let mut skipped: Vec<(String, String)> = Vec::new();
 
         // We need to collect the entries first because we'd
         // otherwise borrow the source archive mutably while also
@@ -8818,21 +8849,48 @@ impl App {
             let source_name = source_archive.file_name.clone();
             let target_name = archives[target].file_name.clone();
 
-            let mut valid_indices: Vec<usize> = entry_indices
+            let target_version = archives[target].version;
+
+            let mut candidates: Vec<usize> = entry_indices
                 .iter()
                 .copied()
                 .filter(|&index| index < source_archive.entries.len())
                 .collect();
-            valid_indices.sort_unstable();
-            valid_indices.dedup();
+            candidates.sort_unstable();
+            candidates.dedup();
 
-            let entries: Vec<crate::archive::EntryInfo> = valid_indices
-                .iter()
-                .map(|&index| source_archive.entries[index].clone())
-                .collect();
+            let mut valid_indices = Vec::with_capacity(candidates.len());
+            let mut entries: Vec<crate::archive::EntryInfo> = Vec::with_capacity(candidates.len());
+            for index in candidates {
+                let mut entry = source_archive.entries[index].clone();
+                if let Some(problem) =
+                    crate::parser::entry_name_problem(&entry.file_name, target_version)
+                {
+                    skipped.push((entry.file_name.to_string(), problem));
+                    continue;
+                }
+                if entry.override_bytes.is_none() && !entry.imported {
+                    // The entry's offset points into the source file, which
+                    // the target cannot read, so the entry carries its bytes.
+                    match crate::parser::read_entry_bytes(source_archive, &entry) {
+                        Ok(bytes) => entry.override_bytes = Some(Arc::new(bytes.into_owned())),
+                        Err(error) => {
+                            skipped.push((entry.file_name.to_string(), error.to_string()));
+                            continue;
+                        }
+                    }
+                }
+                valid_indices.push(index);
+                entries.push(entry);
+            }
 
             (source_name, target_name, valid_indices, entries)
         };
+        if let Some(source_archive) = self.editor.archives_mut().get_mut(source) {
+            for (name, reason) in &skipped {
+                source_archive.add_log(t::log_import_skipped(name.as_str(), reason.as_str()));
+            }
+        }
         if entries.is_empty() {
             return;
         }
@@ -8865,24 +8923,27 @@ impl App {
         self.drop_agr_cache_for_archive(&source_name);
         self.drop_agr_cache_for_archive(&target_name);
 
-        // Insert into the target archive. If the target already
-        // has an entry with the same name, we rename the moved
-        // copy to avoid silent overwrites. IMGF's drag-and-drop
-        // does the same on conflict — we get it for free here.
+        // Insert into the target archive. A moved entry whose name the
+        // target already uses (ignoring case, as the games do) is kept as a
+        // backup copy under a free `.bak` name instead of overwriting, as
+        // IMGF's drag-and-drop does on conflict.
         if let Some(target_archive) = self.editor.archives_mut().get_mut(target) {
             let target_version = target_archive.version;
+            let mut taken: crate::collections::HashSet<compact_str::CompactString> = target_archive
+                .entries
+                .iter()
+                .map(|entry| entry.file_name_lower.clone())
+                .collect();
             for mut entry in entries {
-                if target_archive
-                    .entries
-                    .iter()
-                    .any(|e| e.file_name == entry.file_name)
-                {
-                    // Append ".bak" to disambiguate. We could
-                    // prompt the user, but the IMGF behaviour
-                    // is "just do it", so we follow that lead.
-                    let bak_name = compact_str::format_compact!("{}.bak", entry.file_name);
-                    entry.rename_for_version(bak_name, target_version);
-                }
+                let name = if taken.contains(entry.file_name_lower.as_str()) {
+                    backup_entry_name(&entry.file_name, &taken, target_version)
+                } else {
+                    entry.file_name.clone()
+                };
+                // Re-encoding also fits the stored name to the target's
+                // name field (Xbox 360 names are a byte longer).
+                entry.rename_for_version(name, target_version);
+                taken.insert(entry.file_name_lower.clone());
                 target_archive.entries.push(entry);
             }
             target_archive.dirty = true;
@@ -10977,6 +11038,9 @@ mod tests {
             source.entries.push(EntryInfo::new("a.nif"));
             source.entries.push(EntryInfo::new("b.nif"));
             source.entries.push(EntryInfo::new("c.nif"));
+            for entry in &mut source.entries {
+                entry.override_bytes = Some(Arc::new(vec![1, 2, 3]));
+            }
             source.entries[2].selected = true;
             source.update_selected_list("", false);
             source.texture_cache.insert(2, Arc::new(Vec::new()));
@@ -12312,6 +12376,73 @@ mod tests {
         app.editor.archives()[0].progress.finish();
         let _ = app.update(Message::DeleteSelected);
         assert_eq!(entry_names(&app), ["second.txd"]);
+    }
+
+    #[test]
+    fn entries_moved_between_tabs_keep_their_bytes_and_get_free_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source.img");
+        let target_path = dir.path().join("target.img");
+        write_v2_archive(&source_path, &["ENTRY.dff", "skin.dff"]);
+        write_v2_archive(&target_path, &["entry.dff"]);
+        let mut app = test_app();
+        for path in [&source_path, &target_path] {
+            assert!(
+                app.editor
+                    .add_opened_archive(ArchiveInfo::open(path).unwrap())
+            );
+        }
+
+        app.move_entries_between_archives(0, 1, &[0, 1]);
+
+        assert!(app.editor.archives()[0].entries.is_empty());
+        assert_eq!(
+            app.editor.archives()[1]
+                .entries
+                .iter()
+                .map(|entry| entry.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["entry.dff", "ENTRY.dff.bak", "skin.dff"],
+            "a name the target already uses (ignoring case) becomes a backup"
+        );
+        app.editor.select_archive(1);
+        run_message_waves(&mut app, vec![Message::SaveArchive]);
+
+        let reopened = ArchiveInfo::open(&target_path).unwrap();
+        let data = |name: &str| {
+            let entry = reopened
+                .entries
+                .iter()
+                .find(|entry| entry.file_name == name)
+                .unwrap();
+            crate::parser::read_entry_data(&reopened, entry).unwrap()
+        };
+        assert!(data("entry.dff").iter().all(|&byte| byte == b'A'));
+        assert!(
+            data("ENTRY.dff.bak").iter().all(|&byte| byte == b'A'),
+            "the source's first entry"
+        );
+        assert!(
+            data("skin.dff").iter().all(|&byte| byte == b'B'),
+            "moved entries must keep their own bytes, not read the target file at their old offset"
+        );
+    }
+
+    #[test]
+    fn backup_names_stay_unique_and_fit_the_name_field() {
+        let taken: crate::collections::HashSet<compact_str::CompactString> =
+            ["skin.dff", "skin.dff.bak"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        assert_eq!(
+            backup_entry_name("skin.dff", &taken, ImgVersion::Two),
+            "skin.dff~2.bak"
+        );
+        let long = "a_very_long_name_123.dff";
+        let backup = backup_entry_name(long, &Default::default(), ImgVersion::Two);
+        assert!(backup.ends_with(".bak"));
+        assert!(crate::parser::entry_name_problem(&backup, ImgVersion::Two).is_none());
     }
 
     #[test]
