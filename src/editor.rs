@@ -68,6 +68,8 @@ pub struct Editor {
     /// Right-click context selection adds to the existing selection
     /// instead of replacing it (`Config::context_selection_accumulates`).
     pub(crate) context_selection_accumulates: bool,
+    /// Last archive id handed out by [`Editor::add_archive`].
+    last_archive_uid: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,7 +121,9 @@ impl Editor {
         self.pending_messages.push(message);
     }
 
-    pub fn add_archive(&mut self, archive: ArchiveInfo) {
+    pub fn add_archive(&mut self, mut archive: ArchiveInfo) {
+        self.last_archive_uid += 1;
+        archive.uid = self.last_archive_uid;
         self.archives.push(archive);
         self.selected_archive = Some(self.archives.len() - 1);
         self.selected_entry = None;
@@ -363,8 +367,11 @@ impl Editor {
     }
 
     /// Replace the archive at `index` (used after an async save completes).
-    pub fn replace_archive(&mut self, index: usize, archive: ArchiveInfo) {
+    /// Swap in a new copy of the archive at `index` (a saved, packed or
+    /// folder-imported copy of it); the tab keeps its identity.
+    pub fn replace_archive(&mut self, index: usize, mut archive: ArchiveInfo) {
         if index < self.archives.len() {
+            archive.uid = self.archives[index].uid;
             self.archives[index] = archive;
         }
     }

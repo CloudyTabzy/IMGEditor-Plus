@@ -515,13 +515,12 @@ pub enum Message {
     /// File ▸ Reset game folder: back to the automatic guess.
     ResetGameFolder,
     FolderScanCompleted {
-        index: usize,
+        target: ArchiveTarget,
         result: Result<FolderImportPlan, String>,
     },
     ConfirmFolderImport(DuplicatePolicy),
     CancelFolderImport,
     FolderImportCompleted {
-        index: usize,
         target: ArchiveTarget,
         result: Result<FolderImportOutcome, String>,
     },
@@ -1133,16 +1132,18 @@ fn backup_entry_name(
 /// Stable identity for an archive targeted by an asynchronous task (import,
 /// save, pack, export, validation, texture replace).
 ///
-/// Carrying name and path alongside the slot index lets completions and
+/// Carrying the archive's id alongside the slot index lets completions and
 /// pre-flight confirmations survive another tab closing (which shifts
-/// indices) and discard safely if the target archive itself was closed.
-/// Two targets are equal when they name the same archive; `index` is only
-/// the slot where it was last seen and `task` the task it was issued to.
+/// indices) or a Save as (which renames the archive), and discard safely if
+/// the target archive itself was closed: a reopened file is a new tab with
+/// a new id. Two targets are equal when they name the same archive; `index`
+/// is only the slot where it was last seen and `task` the task it was
+/// issued to.
 #[derive(Debug, Clone)]
 pub struct ArchiveTarget {
     pub index: usize,
-    pub file_name: String,
-    pub path: Option<PathBuf>,
+    /// The archive's session-unique id ([`ArchiveInfo::uid`]).
+    pub uid: u64,
     /// The background task this target was issued to, if any; its result
     /// releases that task's claim on the archive.
     pub task: Option<u64>,
@@ -1153,7 +1154,8 @@ pub struct ArchiveTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskKind {
     /// Saves or swaps back a copy of the archive (save, pack, folder
-    /// import), so an edit made meanwhile would be lost: edits wait.
+    /// import, and the pre-save check and repair plan leading into a
+    /// save), so an edit made meanwhile would be lost: edits wait.
     Rewrites,
     /// Reads a snapshot (export, validation) or prepares patches that are
     /// checked against the archive's generation (Fix & Save, conversions).
@@ -1191,20 +1193,19 @@ impl ArchiveTarget {
     fn from_archive(index: usize, archive: &ArchiveInfo) -> Self {
         Self {
             index,
-            file_name: archive.file_name.clone(),
-            path: archive.path.clone(),
+            uid: archive.uid,
             task: None,
         }
     }
 
     fn matches(&self, archive: &ArchiveInfo) -> bool {
-        archive.file_name == self.file_name && archive.path == self.path
+        archive.uid == self.uid
     }
 }
 
 impl PartialEq for ArchiveTarget {
     fn eq(&self, other: &Self) -> bool {
-        self.file_name == other.file_name && self.path == other.path
+        self.uid == other.uid
     }
 }
 
@@ -1543,7 +1544,7 @@ pub struct App {
     pub update_state: UpdateState,
     pub update_check_manual: bool,
     pub toast: Option<String>,
-    pub pending_folder_import: Option<(usize, FolderImportPlan)>,
+    pub pending_folder_import: Option<(ArchiveTarget, FolderImportPlan)>,
     /// Import waiting on the pre-flight format check dialog.
     pub pending_import: Option<PendingImport>,
     /// Imports waiting on the duplicate-names dialog, which shows the
@@ -1557,9 +1558,7 @@ pub struct App {
     /// dropped so they can never land on a reopened copy.
     orphaned_tasks: Vec<u64>,
     next_task_id: u64,
-    /// Identities archives had before a Save as gave them a new name, so
-    /// work issued before the rename still finds them.
-    archive_renames: Vec<(ArchiveTarget, ArchiveTarget)>,
+
     /// Paths accumulated from one OS drag-and-drop burst before flushing
     /// them as a single batch.
     pending_drop_paths: Vec<PathBuf>,
@@ -1929,7 +1928,7 @@ impl App {
             tasks_in_flight: Vec::new(),
             orphaned_tasks: Vec::new(),
             next_task_id: 0,
-            archive_renames: Vec::new(),
+
             pending_drop_paths: Vec::new(),
             drop_flush_scheduled: false,
             pending_save: None,
@@ -2167,19 +2166,7 @@ impl App {
             }
             archives.iter().position(|archive| target.matches(archive))
         };
-        let mut current = target;
-        // Follow Save as renames, oldest first; the chain is finite.
-        for _ in 0..=self.archive_renames.len() {
-            if let Some(index) = find(current) {
-                return Some(index);
-            }
-            current = &self
-                .archive_renames
-                .iter()
-                .find(|(old, _)| old == current)?
-                .1;
-        }
-        None
+        find(target)
     }
 
     /// Start an import. When the archive has a validator target, run the
@@ -2342,43 +2329,6 @@ impl App {
             });
         }
         Task::batch(tasks)
-    }
-
-    /// A save under a new name (Save as) changes the archive's identity;
-    /// work still waiting on it follows it to the new name.
-    fn retarget_pending(&mut self, old: &ArchiveTarget, new: &ArchiveTarget) {
-        self.archive_renames.push((old.clone(), new.clone()));
-        let follow = |plan: &mut FolderImportPlan| {
-            if plan.target_archive_name == old.file_name && plan.target_archive_path == old.path {
-                plan.target_archive_name = new.file_name.clone();
-                plan.target_archive_path = new.path.clone();
-            }
-        };
-        if let Some((_, plan)) = self.pending_folder_import.as_mut() {
-            follow(plan);
-        }
-        if let Some((plan, _)) = self
-            .pending_import
-            .as_mut()
-            .and_then(|pending| pending.folder.as_mut())
-        {
-            follow(plan);
-        }
-        if let Some(pending) = self.pending_import.as_mut()
-            && pending.target == *old
-        {
-            pending.target = new.clone();
-        }
-        for pending in &mut self.pending_duplicates {
-            if pending.target == *old {
-                pending.target = new.clone();
-            }
-        }
-        for deferred in &mut self.deferred_imports {
-            if deferred.target == *old {
-                deferred.target = new.clone();
-            }
-        }
     }
 
     /// Apply a batch unless some files are named like entries already in
@@ -4066,7 +4016,7 @@ impl App {
             // Claim synchronously on the UI thread so Iced activates the
             // progress/animation tickers immediately and refuses concurrent
             // operations on this archive.
-            let Some(target) = self.claim_archive_task(index, TaskKind::Reads) else {
+            let Some(target) = self.claim_archive_task(index, TaskKind::Rewrites) else {
                 self.toast = Some(t::toast_operation_running());
                 return Task::none();
             };
@@ -4149,7 +4099,7 @@ impl App {
     }
 
     fn scan_import_folder_task(
-        index: usize,
+        target: ArchiveTarget,
         archive: ArchiveInfo,
         folder: PathBuf,
     ) -> Task<Message> {
@@ -4160,7 +4110,7 @@ impl App {
                     .map_err(|error| format!("folder scan task panicked: {error}"))?
                     .map_err(|error| error.to_string())
             },
-            move |result| Message::FolderScanCompleted { index, result },
+            move |result| Message::FolderScanCompleted { target, result },
         )
     }
 
@@ -4185,23 +4135,8 @@ impl App {
                     .map_err(|error| format!("folder import task panicked: {error}"))?
                     .map_err(|error| error.to_string())
             },
-            move |result| Message::FolderImportCompleted {
-                index,
-                target,
-                result,
-            },
+            move |result| Message::FolderImportCompleted { target, result },
         )
-    }
-
-    fn folder_import_target_matches(
-        &self,
-        index: usize,
-        target_name: &str,
-        target_path: Option<&PathBuf>,
-    ) -> bool {
-        self.editor.archives().get(index).is_some_and(|archive| {
-            archive.file_name == target_name && archive.path.as_ref() == target_path
-        })
     }
 
     fn run_pack(
@@ -4440,7 +4375,7 @@ impl App {
                 {
                     // Plan and patch on a background task so a big
                     // archive never freezes the dialog.
-                    let Some(target) = self.claim_archive_task(index, TaskKind::Reads) else {
+                    let Some(target) = self.claim_archive_task(index, TaskKind::Rewrites) else {
                         self.close_after_save = None;
                         self.toast = Some(t::toast_operation_running());
                         return Task::none();
@@ -5344,14 +5279,10 @@ impl App {
                             self.toast = Some(t::toast_archive_closed());
                             return Task::none();
                         };
-                        let saved = ArchiveTarget::from_archive(index, &archive);
                         self.editor.replace_archive(index, archive);
                         self.restore_missing_mmaps();
                         if let Some(archive) = self.editor.archives_mut().get_mut(index) {
                             Self::adopt_target(&self.config, archive);
-                        }
-                        if saved != target {
-                            self.retarget_pending(&target, &saved);
                         }
                         if self.editor.selected_archive() == Some(index) {
                             let _ = self.refresh_inspection();
@@ -5798,7 +5729,11 @@ impl App {
                     self.toast = Some(t::toast_open_archive_to_import_folder());
                     return Task::none();
                 };
-                Self::scan_import_folder_task(index, archive, folder)
+                Self::scan_import_folder_task(
+                    ArchiveTarget::from_archive(index, &archive),
+                    archive,
+                    folder,
+                )
             }
             Message::ImportFolderResult(None) => Task::none(),
             Message::PickGameFolder => {
@@ -5816,7 +5751,7 @@ impl App {
             Message::GameFolderPicked(Some(root)) => self.apply_game_folder(Some(root)),
             Message::GameFolderPicked(None) => Task::none(),
             Message::ResetGameFolder => self.apply_game_folder(None),
-            Message::FolderScanCompleted { index, result } => {
+            Message::FolderScanCompleted { target, result } => {
                 match result {
                     Ok(plan) if plan.files.is_empty() => {
                         self.toast = Some(t::toast_no_files_in_folder(
@@ -5824,12 +5759,8 @@ impl App {
                         ));
                     }
                     Ok(plan) => {
-                        if self.folder_import_target_matches(
-                            index,
-                            &plan.target_archive_name,
-                            plan.target_archive_path.as_ref(),
-                        ) {
-                            self.pending_folder_import = Some((index, plan));
+                        if self.resolve_archive_target(&target).is_some() {
+                            self.pending_folder_import = Some((target, plan));
                         } else {
                             self.toast = Some(t::toast_folder_scan_target_changed());
                         }
@@ -5841,21 +5772,13 @@ impl App {
                 Task::none()
             }
             Message::ConfirmFolderImport(duplicate_policy) => {
-                let Some((index, plan)) = self.pending_folder_import.take() else {
+                let Some((target, plan)) = self.pending_folder_import.take() else {
                     return Task::none();
                 };
-                if !self.folder_import_target_matches(
-                    index,
-                    &plan.target_archive_name,
-                    plan.target_archive_path.as_ref(),
-                ) {
-                    self.toast = Some(t::toast_target_archive_deselected());
-                    return Task::none();
-                }
-                if self.editor.archives().get(index).is_none() {
+                let Some(index) = self.resolve_archive_target(&target) else {
                     self.toast = Some(t::toast_target_archive_closed());
                     return Task::none();
-                }
+                };
                 if self.archive_task_running(index) {
                     self.toast = Some(t::toast_operation_running());
                     return Task::none();
@@ -5871,17 +5794,13 @@ impl App {
                 self.pending_folder_import = None;
                 Task::none()
             }
-            Message::FolderImportCompleted { index, result, .. } => {
+            Message::FolderImportCompleted { target, result } => {
                 match result {
                     Ok(outcome) => {
-                        if !self.folder_import_target_matches(
-                            index,
-                            &outcome.target_archive_name,
-                            outcome.target_archive_path.as_ref(),
-                        ) {
+                        let Some(index) = self.resolve_archive_target(&target) else {
                             self.toast = Some(t::toast_folder_import_discarded());
                             return Task::none();
-                        }
+                        };
                         let summary = outcome.summary;
                         self.editor.replace_archive(index, outcome.archive);
                         if let Some(archive) = self.editor.archives_mut().get_mut(index) {
@@ -12667,6 +12586,86 @@ mod tests {
     }
 
     #[test]
+    fn an_import_for_a_closed_tab_never_lands_on_a_tab_reusing_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.editor.new_archive();
+        let closed = first_target(&app);
+        let _ = app.close_archive_at(0);
+        app.editor.new_archive();
+        assert_eq!(
+            app.editor.archives()[0].file_name,
+            "Untitled",
+            "the name is free again"
+        );
+        let loose = write_import_files(dir.path(), &["late.txd"]);
+
+        let _ = app.update(Message::ImportCompleted {
+            target: closed,
+            checked: false,
+            on_duplicate: None,
+            result: Ok(crate::parser::prepare_import_batch(&loose, ImgVersion::One)),
+        });
+
+        assert!(app.editor.archives()[0].entries.is_empty());
+        assert!(!app.editor.archives()[0].dirty);
+        assert_eq!(
+            app.toast.as_deref(),
+            Some(t::toast_target_archive_closed().as_str())
+        );
+    }
+
+    #[test]
+    fn a_drop_during_the_pre_save_check_waits_instead_of_cancelling_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["mods"]);
+        app.editor.archives_mut()[0].target_game = Some("sa");
+        app.editor.archives_mut()[0].dirty = true;
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        let dropped = write_import_files(&loose, &["late.txd"]);
+
+        // No report yet: the save validates first.
+        let validation = app.update(Message::SaveArchive);
+        run_message_waves(
+            &mut app,
+            dropped.into_iter().map(Message::FilesDropped).collect(),
+        );
+        assert_eq!(entry_names(&app), ["entry.dff"], "the drop waits");
+        let follow_up: Vec<Message> = drain_task(validation);
+        run_message_waves(&mut app, follow_up);
+
+        assert!(app.pending_save.is_none());
+        let saved = ArchiveInfo::open(dir.path().join("mods.img")).unwrap();
+        assert_eq!(saved.entries.len(), 1, "the save ran before the import");
+        assert_eq!(entry_names(&app), ["entry.dff", "late.txd"]);
+        assert!(
+            app.editor.archives()[0].dirty,
+            "the import after the save is unsaved"
+        );
+    }
+
+    #[test]
+    fn a_folder_import_lands_after_a_tab_to_its_left_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_archives(dir.path(), &["left", "mods"]);
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let _ = write_import_files(&folder, &["new.txd"]);
+
+        run_message_waves(&mut app, vec![Message::ImportFolderResult(Some(folder))]);
+        assert!(app.pending_folder_import.is_some());
+        let import = app.update(Message::ConfirmFolderImport(DuplicatePolicy::Skip));
+        let _ = app.close_archive_at(0);
+        for message in drain_task(import) {
+            let _ = app.update(message);
+        }
+
+        assert_eq!(app.editor.archives()[0].file_name, "mods");
+        assert_eq!(entry_names(&app), ["entry.dff", "new.txd"]);
+    }
+
+    #[test]
     fn a_waiting_save_keeps_its_archive_when_another_tab_closes() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with_archives(dir.path(), &["first", "second"]);
@@ -13039,15 +13038,13 @@ mod tests {
 
         // Folder import: Escape cancels before anything is imported.
         app.pending_folder_import = Some((
-            0,
+            first_target(&app),
             FolderImportPlan {
                 folder: std::path::PathBuf::from("mods"),
                 files: vec![std::path::PathBuf::from("mods/a.dff")],
                 scan_skipped: Vec::new(),
                 duplicate_count: 0,
                 total_bytes: 1,
-                target_archive_name: app.editor.archives()[0].file_name.clone(),
-                target_archive_path: None,
             },
         ));
         assert!(app.modal_open());

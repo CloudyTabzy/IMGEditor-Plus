@@ -488,6 +488,10 @@ pub struct ArchiveInfo {
     /// Latest texture-compatibility report (see `compat::scan`); cleared
     /// by `invalidate_entry_caches` so it never describes stale entries.
     pub compat_report: Option<crate::compat::scan::ScanReport>,
+    /// Session-unique id of the open tab holding this archive, assigned
+    /// by [`crate::editor::Editor::add_archive`]: stable across Save as,
+    /// never reused, so asynchronous work can find exactly its archive.
+    pub uid: u64,
     /// Validator target for this archive (`gta3`/`vc`/`sa`/`bully`).
     /// Set by the game picker and persisted per path in the config, so
     /// the choice survives closing the archive and restarting.
@@ -533,6 +537,7 @@ impl ArchiveInfo {
             create_new,
             update_search: false,
             dirty: false,
+            uid: 0,
             source_mmap: None,
             last_export_folder: None,
             sort: SortState::default(),
@@ -583,6 +588,7 @@ impl ArchiveInfo {
             create_new: false,
             update_search: false,
             dirty: false,
+            uid: 0,
             source_mmap: None,
             last_export_folder: None,
             sort: SortState::default(),

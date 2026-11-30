@@ -109,8 +109,6 @@ pub struct FolderImportPlan {
     pub scan_skipped: Vec<String>,
     pub duplicate_count: usize,
     pub total_bytes: u64,
-    pub target_archive_name: String,
-    pub target_archive_path: Option<PathBuf>,
 }
 
 impl FolderImportPlan {
@@ -133,8 +131,6 @@ pub struct FolderImportSummary {
 pub struct FolderImportOutcome {
     pub archive: ArchiveInfo,
     pub summary: FolderImportSummary,
-    pub target_archive_name: String,
-    pub target_archive_path: Option<PathBuf>,
     /// A replacement removed a duplicate row, so entry indices moved.
     pub entries_shifted: bool,
 }
@@ -205,8 +201,6 @@ pub fn scan_import_folder(
         scan_skipped,
         duplicate_count,
         total_bytes,
-        target_archive_name: archive.file_name.clone(),
-        target_archive_path: archive.path.clone(),
     })
 }
 
@@ -370,8 +364,6 @@ impl FolderImportTask {
         Ok(FolderImportOutcome {
             archive,
             summary,
-            target_archive_name: plan.target_archive_name,
-            target_archive_path: plan.target_archive_path,
             entries_shifted,
         })
     }
