@@ -79,6 +79,7 @@ impl SaveTask {
             eprintln!("save failed: {err}");
         } else {
             progress.set_percentage(1.0);
+            archive.dirty = false;
             archive.add_log(t::log_archive_saved());
         }
         // Must run on every path: a successful save that skipped this
@@ -817,6 +818,25 @@ mod tests {
             "a successful save must release the progress slot"
         );
         assert_eq!(saved.progress.percentage(), 1.0);
+    }
+
+    #[test]
+    fn successful_save_clears_the_dirty_flag() {
+        // Regression: a saved archive stayed dirty, so closing the app
+        // after Save or Pack still asked to save the changes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.img");
+        std::fs::write(&path, [b"VER2".as_slice(), &0_u32.to_le_bytes()].concat()).unwrap();
+
+        let mut archive = ArchiveInfo::new("edited.img", false, ImgVersion::Two);
+        archive.path = Some(path.clone());
+        crate::parser::pc_v2::PcV2Parser.open(&mut archive).unwrap();
+        archive.dirty = true;
+
+        let saved = SaveTask::new(archive, path, ImgVersion::Two)
+            .run_blocking()
+            .expect("empty archive must save");
+        assert!(!saved.dirty, "a saved archive has no unsaved changes");
     }
 
     fn write_entry_record(output: &mut impl Write, offset: u32, sector: u32, name: &str) {

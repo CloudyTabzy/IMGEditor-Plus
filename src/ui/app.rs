@@ -11941,6 +11941,54 @@ mod tests {
     }
 
     #[test]
+    fn saving_or_packing_clears_the_unsaved_changes_guard() {
+        // Issue #1 follow-up: replace > save (or pack) > close still asked
+        // to save, because the saved archive came back marked dirty.
+        for finish in [Message::SaveArchive, Message::PackArchive] {
+            let dir = tempfile::tempdir().unwrap();
+            let img = dir.path().join("mods.img");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"VER2");
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.extend_from_slice(&crate::parser::encode_entry_name("skin.dff"));
+            bytes.resize(2048, 0);
+            bytes.extend_from_slice(&[b'A'; 2048]);
+            std::fs::write(&img, &bytes).unwrap();
+            let loose = dir.path().join("loose");
+            std::fs::create_dir(&loose).unwrap();
+            let replacement = write_import_files(&loose, &["skin.dff"]);
+
+            let mut app = test_app();
+            assert!(
+                app.editor
+                    .add_opened_archive(ArchiveInfo::open(&img).unwrap())
+            );
+            run_message_waves(
+                &mut app,
+                vec![Message::ImportReplaceFilesResult(replacement)],
+            );
+            assert!(app.editor.archives()[0].dirty, "the replace is unsaved");
+
+            run_message_waves(&mut app, vec![finish.clone()]);
+
+            let archive = &app.editor.archives()[0];
+            assert!(
+                archive.entries[0].imported,
+                "{finish:?} kept the replacement"
+            );
+            assert!(!archive.dirty, "{finish:?} must leave the archive clean");
+            let _ = app.update(Message::WindowCloseRequested(iced::window::Id::unique()));
+            assert!(
+                app.pending_close.is_none(),
+                "closing after {finish:?} must not ask to save"
+            );
+        }
+    }
+
+    #[test]
     fn guard_save_closes_the_archive_after_a_successful_save() {
         use crate::compat::scan::ScanReport;
 
